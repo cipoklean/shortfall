@@ -26,12 +26,14 @@ Confluence both present.
    sets. Only these count toward the impact map.
 3. **Drug list**: paste or upload a CSV (10-digit NDCs are normalized to
    11-digit HIPAA format automatically), or press **Load sample hospital**
-   (creates a fictional Confluence space, drug list and Jira project using
-   the normal product APIs — no patient data anywhere).
+   (creates a fictional perioperative/ICU Confluence space `SHOSP` with 10
+   protocol pages owned by your user and a 12-item surgical drug list using
+   the normal product APIs — no patient data anywhere, and maps impact
+   immediately with zero CQL indexing lag).
 4. **Response mode**: automatic Jira response creation is **OFF by default**
-   on fresh installs. Choose the Jira project for responses, and only enable
-   automatic creation if you want sync to open Jira work items without a
-   manual click (capped at 1 open response per shorted ingredient).
+   on fresh installs. Choose an existing Jira project for responses, and only
+   enable automatic creation if you want sync to open Jira work items without
+   a manual click (capped at 1 open response per shorted ingredient).
 5. **Run first sync**. The dashboard shows matched shortages (matched by
    10→11-digit HIPAA NDC first, then whole-word, combination-aware RxNorm
    ingredient + dosage form), distinct affected protocols, owners, and the
@@ -84,23 +86,39 @@ Confluence both present.
 
 ## Verified on the reference demo site
 
-All of the following ran against live data on `one-atlas-ojjg.atlassian.net`
-(2026-11-17), not fixtures:
+All of the following ran against live openFDA data on
+`one-atlas-ojjg.atlassian.net` (v7.17.0), not fixtures:
 
-- Sync queued as an async job fetched 1,580 FDA records
-  (`meta.last_updated` 2026-11-13) and matched 305 presentations against a
-  12-item formulary; re-running produced zero duplicates.
-- The sample hospital loader created space `SHOSP` with six fictional
-  protocol pages and a 12-item formulary via the normal Confluence v2 APIs.
-- Impact mapping found 72 affected pages/work items via CQL.
-- Response creation produced Jira work item `PROC-126`; the byline notice
-  on "Rapid sequence intubation order set" links to it.
+- Sync queued as an async job fetched 1,581 FDA records
+  (`meta.last_updated` 2026-11-20) and matched 189 presentations (`174`
+  Current, `3` To Be Discontinued, `12` Resolved) against the 12-item
+  surgical formulary with strict single-vs-combination symmetry; re-running
+  produced zero duplicates and used **17 Forge SQL statements combined**
+  (`11` no-change sync + `6` dashboard load).
+- The sample hospital loader idempotently created/updated space `SHOSP` with
+  10 fictional perioperative/ICU protocol pages (owned by the logged-in user)
+  and 12 surgical formulary items via Confluence v2 APIs.
+- Direct Confluence v2 scanning + Teamwork Graph enrichment mapped **10
+  distinct affected protocols** (`8 direct · 2 2nd-hop` via
+  `confluencePageLinkedConfluencePages`: *ED airway escalation checklist* and
+  *Orthopedic arthroplasty admission order set*), with zero self-matching
+  Jira tickets.
+- Response creation opened 1 `[Shortage]` work item per shorted ingredient
+  with status-based priority (`High` / `Medium`), clickable ADF links, and
+  6 linked `[Owner Review]` tasks (`PROC-405`–`PROC-410`) assigned to the
+  resolved human owner with real Jira `Relates` links.
+- Reversal flow opened `PROC-404` for resolved Bumetanide Injection, and the
+  Rovo **Shortfall** agent answered *"Which temporary changes still need to
+  be reversed?"* with `PROC-404`, `"Reversal in progress"`, a 4-step
+  actionable checklist with owner & Confluence page link, and the clickable
+  `openFDA record (raw data)` link next to the disclaimer.
 
 ## Reduced mode
 
 - Teamwork Graph calls run only in a real user context (Forge cannot
   impersonate for the graph API). Owner, team, and 2nd-hop linked-page
-  enrichment therefore runs when a user clicks **Enrich owners** on the
-  dashboard rather than in the scheduled job; missing graph scopes are
-  listed under "Reduced mode" on the dashboard instead of failing.
+  enrichment therefore runs when a user clicks **Enrich owners & links
+  (Teamwork Graph)** on the dashboard rather than in the scheduled job;
+  missing graph scopes are listed under "Reduced mode" on the dashboard
+  instead of failing.
 - The openFDA disclaimer appears wherever FDA data is shown.
