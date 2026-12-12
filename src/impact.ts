@@ -141,10 +141,12 @@ function textMatchesAnyTerm(plainText: string, terms: string[]): boolean {
 async function loadClinicalSpacePagesDirectly(spaceKeys: string[]): Promise<{
   pages: DirectPageRecord[];
   livePageIdsBySpace: Map<string, Set<string>>;
+  completeSpaces: Set<string>;
   error?: string;
 }> {
   const pages: DirectPageRecord[] = [];
   const livePageIdsBySpace = new Map<string, Set<string>>();
+  const completeSpaces = new Set<string>();
   const userCache = new Map<string, { name: string; accountId: string } | null>();
 
   const lookupHuman = async (accountId?: string): Promise<{ name: string; accountId: string } | null> => {
@@ -179,6 +181,8 @@ async function loadClinicalSpacePagesDirectly(spaceKeys: string[]): Promise<{
   for (const rawKey of spaceKeys) {
     const spaceKey = rawKey.trim();
     if (!spaceKey) continue;
+    const liveIds = new Set<string>();
+    let scanComplete = false;
     try {
       const spRes = await api
         .asApp()
@@ -189,63 +193,100 @@ async function loadClinicalSpacePagesDirectly(spaceKeys: string[]): Promise<{
       const spBody = (await spRes.json()) as {
         results?: { id?: string; key?: string; homepageId?: string }[];
       };
-      const space = spBody.results?.find((s) => s.key === spaceKey) ?? spBody.results?.[0];
+      const space = spBody.results?.find((sp) => sp.key === spaceKey) ?? spBody.results?.[0];
       if (!space?.id) continue;
 
-      const pgRes = await api
-        .asApp()
-        .requestConfluence(
-          route`/wiki/api/v2/spaces/${space.id}/pages?limit=100&body-format=storage`,
-          { headers: { Accept: 'application/json' } },
-        );
-      if (!pgRes.ok) continue;
-      const pgBody = (await pgRes.json()) as {
-        results?: {
-          id?: string;
-          title?: string;
-          status?: string;
-          ownerId?: string;
-          authorId?: string;
-          version?: { authorId?: string };
-          _links?: { webui?: string };
-          body?: { storage?: { value?: string } };
-        }[];
-      };
+      let cursor: string | undefined;
+      let pageBatches = 0;
+      let scannedItems = 0;
+      let failed = false;
+      let hasNext = false;
 
-      const liveIds = new Set<string>();
-      for (const p of pgBody.results ?? []) {
-        if (!p.id || (p.status && p.status !== 'current')) continue;
-        const pageId = String(p.id);
-        liveIds.add(pageId);
-        // Skip the space homepage itself (e.g. "Sample Hospital Home").
-        if (space.homepageId && pageId === String(space.homepageId)) continue;
+      do {
+        pageBatches++;
+        const requestInit = { headers: { Accept: 'application/json' } };
+        const pgRes = cursor
+          ? await api
+              .asApp()
+              .requestConfluence(
+                route`/wiki/api/v2/spaces/${space.id}/pages?limit=100&body-format=storage&cursor=${cursor}`,
+                requestInit,
+              )
+          : await api
+              .asApp()
+              .requestConfluence(
+                route`/wiki/api/v2/spaces/${space.id}/pages?limit=100&body-format=storage`,
+                requestInit,
+              );
+        if (!pgRes.ok) {
+          failed = true;
+          break;
+        }
+        const pgBody = (await pgRes.json()) as {
+          results?: {
+            id?: string;
+            title?: string;
+            status?: string;
+            ownerId?: string;
+            authorId?: string;
+            version?: { authorId?: string };
+            _links?: { webui?: string };
+            body?: { storage?: { value?: string } };
+          }[];
+          _links?: { next?: string };
+        };
 
-        const candidates = [p.ownerId, p.authorId, p.version?.authorId].filter(Boolean) as string[];
-        let human: { name: string; accountId: string } | null = null;
-        for (const cid of [...new Set(candidates)]) {
-          human = await lookupHuman(cid);
-          if (human) break;
+        const batch = pgBody.results ?? [];
+        scannedItems += batch.length;
+        for (const pg of batch) {
+          if (!pg.id || (pg.status && pg.status !== 'current')) continue;
+          const pageId = String(pg.id);
+          liveIds.add(pageId);
+          // Skip the space homepage itself (e.g. "Sample Hospital Home").
+          if (space.homepageId && pageId === String(space.homepageId)) continue;
+
+          const candidates = [pg.ownerId, pg.authorId, pg.version?.authorId].filter(Boolean) as string[];
+          let human: { name: string; accountId: string } | null = null;
+          for (const cid of [...new Set(candidates)]) {
+            human = await lookupHuman(cid);
+            if (human) break;
+          }
+
+          const storageXml = pg.body?.storage?.value ?? '';
+          const plainText = `${pg.title ?? ''} ${stripStorageHtml(storageXml)}`.trim();
+          pages.push({
+            id: pageId,
+            title: pg.title ?? `Page ${pageId}`,
+            spaceKey,
+            url: normalizeConfluenceUrl(pg._links?.webui ?? `/wiki/pages/viewpage.action?pageId=${pageId}`),
+            plainText,
+            ownerAccountId: human?.accountId,
+            ownerName: human?.name,
+          });
         }
 
-        const storageXml = p.body?.storage?.value ?? '';
-        const plainText = `${p.title ?? ''} ${stripStorageHtml(storageXml)}`.trim();
-        pages.push({
-          id: pageId,
-          title: p.title ?? `Page ${pageId}`,
-          spaceKey,
-          url: normalizeConfluenceUrl(p._links?.webui ?? `/wiki/pages/viewpage.action?pageId=${pageId}`),
-          plainText,
-          ownerAccountId: human?.accountId,
-          ownerName: human?.name,
-        });
-      }
-      livePageIdsBySpace.set(spaceKey, liveIds);
+        const next = pgBody._links?.next ?? '';
+        hasNext = Boolean(next);
+        cursor = undefined;
+        if (hasNext) {
+          const queryPart = next.includes('?') ? next.slice(next.indexOf('?') + 1) : next;
+          cursor = new URLSearchParams(queryPart).get('cursor') ?? undefined;
+          if (!cursor) {
+            failed = true;
+            break;
+          }
+        }
+      } while (hasNext && pageBatches < 50 && scannedItems < 5000);
+
+      scanComplete = !failed && !hasNext && pageBatches <= 50 && scannedItems <= 5000;
     } catch {
       // Fall back cleanly to CQL for this space if v2 scan fails.
     }
+    livePageIdsBySpace.set(spaceKey, liveIds);
+    if (scanComplete) completeSpaces.add(spaceKey);
   }
 
-  return { pages, livePageIdsBySpace };
+  return { pages, livePageIdsBySpace, completeSpaces };
 }
 
 function isAppAccount(accountType?: string, displayName?: string): boolean {
@@ -408,6 +449,9 @@ export async function runImpactMapping(
   const graph = await probeGraph();
   const missing: string[] = [...graph.missingScopes];
   if (!graph.available && graph.note) missing.push(graph.note);
+  if (settings.clinicalSpaceKeys.length === 0) {
+    missing.push('No clinical Confluence spaces selected in settings');
+  }
 
   progress.impactTotal = shortageKeys.size;
   let pages = 0;
@@ -425,13 +469,15 @@ export async function runImpactMapping(
   // Load active impact rows, response keys, and matched shortages in 3 parallel queries.
   const [active, responseKeyRows, shortages] = await Promise.all([
     query<{
+      id: number;
       shortage_key: string;
       kind: string;
       ref_id: string;
       title: string | null;
       space_key: string | null;
       owner_name: string | null;
-    }>(`SELECT shortage_key, kind, ref_id, title, space_key, owner_name FROM impact_item`),
+      hop: number;
+    }>(`SELECT id, shortage_key, kind, ref_id, title, space_key, owner_name, COALESCE(hop, 1) AS hop FROM impact_item`),
     query<{ jira_issue_key: string }>(
       `SELECT jira_issue_key FROM response WHERE jira_issue_key IS NOT NULL`,
     ),
@@ -490,14 +536,18 @@ export async function runImpactMapping(
   const directScan =
     settings.clinicalSpaceKeys.length > 0
       ? await loadClinicalSpacePagesDirectly(settings.clinicalSpaceKeys)
-      : { pages: [], livePageIdsBySpace: new Map<string, Set<string>>() };
+      : {
+        pages: [],
+        livePageIdsBySpace: new Map<string, Set<string>>(),
+        completeSpaces: new Set<string>(),
+      };
 
   // Prune any impact_item rows referencing deleted Confluence page IDs in scanned spaces.
   const staleDeletedPageIds = new Set<string>();
   for (const r of active) {
     if (r.kind !== 'page' || !r.space_key) continue;
     const liveIds = directScan.livePageIdsBySpace.get(r.space_key);
-    if (liveIds && !liveIds.has(r.ref_id)) {
+    if (directScan.completeSpaces.has(r.space_key) && liveIds && !liveIds.has(r.ref_id)) {
       staleDeletedPageIds.add(r.ref_id);
     }
   }
@@ -539,6 +589,11 @@ export async function runImpactMapping(
 
   const pendingInserts: PendingImpactRow[] = [];
   const ownerUpdates = new Map<string, { kind: string; refId: string; ownerAccountId: string | null; ownerName: string }>();
+  const currentDirectPairs = new Set<string>();
+  const currentHop1SpacePairs = new Set<string>();
+  const directScanComplete =
+    settings.clinicalSpaceKeys.length > 0 &&
+    settings.clinicalSpaceKeys.every((key) => directScan.completeSpaces.has(key));
 
   for (const group of groups.values()) {
     const directHits: DiscoveredItem[] = directScan.pages
@@ -554,11 +609,19 @@ export async function runImpactMapping(
         foundVia: 'confluence-page-scan',
       }));
 
-    // Use CQL only if no clinical spaces were scanned directly via v2.
+    // Never run a site-wide Confluence search. Complete v2 scans need no CQL;
+    // incomplete scans are supplemented by CQL scoped to the configured spaces.
+    const confluencePromise: Promise<{ items: DiscoveredItem[]; error?: string }> =
+      settings.clinicalSpaceKeys.length === 0
+        ? Promise.resolve({ items: [] })
+        : directScanComplete
+          ? Promise.resolve({ items: directHits })
+          : searchConfluence(group.terms, settings.clinicalSpaceKeys).then((cql) => ({
+              items: [...directHits, ...cql.items],
+              error: cql.error,
+            }));
     const [conf, jira] = await Promise.all([
-      directScan.livePageIdsBySpace.size > 0
-        ? Promise.resolve({ items: directHits, error: undefined as string | undefined })
-        : searchConfluence(group.terms, settings.clinicalSpaceKeys),
+      confluencePromise,
       searchJira(group.terms, settings.responseProjectKey, responseKeys),
     ]);
     if (conf.error) missing.push(`confluence: ${conf.error}`);
@@ -577,6 +640,12 @@ export async function runImpactMapping(
       }
     }
     for (const key of group.shortageKeys) {
+      for (const hit of directHits) {
+        if (hit.spaceKey && directScan.completeSpaces.has(hit.spaceKey)) {
+          currentDirectPairs.add(`${key}|${hit.refId}`);
+          currentHop1SpacePairs.add(`${key}|${hit.spaceKey}`);
+        }
+      }
       for (const item of discovered) {
         const dedupeKey = `${key}|${item.kind}|${item.refId}`;
         if (seen.has(dedupeKey)) continue;
@@ -609,6 +678,29 @@ export async function runImpactMapping(
        WHERE kind = ? AND ref_id = ? AND (owner_name IS NULL OR owner_name = '' OR LOWER(owner_name) = 'shortfall')`,
       [upd.ownerAccountId, upd.ownerName, upd.kind, upd.refId],
     );
+  }
+
+  // Only prune mentions from spaces whose v2 scan completed cleanly. This
+  // protects rows in spaces hit by API errors or pagination caps.
+  const staleImpactIds: number[] = [];
+  for (const row of active) {
+    if (row.kind !== 'page' || !row.space_key || !directScan.completeSpaces.has(row.space_key)) {
+      continue;
+    }
+    if (Number(row.hop ?? 1) === 1) {
+      if (!currentDirectPairs.has(`${row.shortage_key}|${row.ref_id}`)) {
+        staleImpactIds.push(row.id);
+      }
+    } else if (Number(row.hop) === 2) {
+      if (!currentHop1SpacePairs.has(`${row.shortage_key}|${row.space_key}`)) {
+        staleImpactIds.push(row.id);
+      }
+    }
+  }
+  for (let i = 0; i < staleImpactIds.length; i += 100) {
+    const chunk = staleImpactIds.slice(i, i + 100);
+    const ph = chunk.map(() => '?').join(',');
+    await execute(`DELETE FROM impact_item WHERE id IN (${ph})`, chunk);
   }
 
   return {

@@ -8,7 +8,7 @@ import {
   resetSqlStatementCount,
   getSqlStatementCount,
 } from './storage/schema';
-import { getSettings, saveSettings, AppSettings } from './settings';
+import { getSettings, saveSettings, sanitizeSettingsForClient, AppSettings } from './settings';
 import { enqueueSync } from './sync';
 import { probeGraph, pageOwners, pageCreator, pageContributors, userTeams, linkedPages } from './graph';
 import { FormularyItem, OPENFDA_DISCLAIMER } from './types';
@@ -30,6 +30,7 @@ import {
 } from './respond';
 import { RxNavClient } from './rxnav';
 import { loadSampleHospital, removeSampleHospital, getSampleState } from './sample';
+import { filterVisibleImpactItems, filterVisibleTemporaryChanges, canViewConfluencePage } from './permissions';
 
 const resolver = new Resolver();
 
@@ -65,28 +66,56 @@ async function getSiteUrl(ctx?: ReqContext): Promise<string> {
   return stored ? stored.replace(/\/+$/, '') : '';
 }
 
-/** Verify the calling user has Jira ADMINISTER permission before changing settings. */
-async function assertAdmin(): Promise<void> {
-  let havePermission: boolean | undefined;
+/** Verify the calling user has Jira ADMINISTER permission before changing settings. Fail closed. */
+export async function assertAdmin(): Promise<void> {
   try {
     const res = await api
       .asUser()
       .requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`, {
         headers: { Accept: 'application/json' },
       });
-    if (res.ok) {
-      const body = (await res.json()) as {
-        permissions?: { ADMINISTER?: { havePermission?: boolean } };
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as {
+      permissions?: { ADMINISTER?: { havePermission?: boolean } };
+    };
+    if (body?.permissions?.ADMINISTER?.havePermission === true) return;
+  } catch {
+    // Fall through to the explicit deny below.
+  }
+  throw new Error('Admin permission is required to modify Shortfall settings.');
+}
+
+/** Require affirmative Jira edit/create (or admin) permission before workflow writes. */
+async function assertWorkflowEditPermission(): Promise<void> {
+  const settings = await getSettings();
+  const projectKey = settings.responseProjectKey?.replace(/"/g, '').trim();
+  try {
+    const res = await api.asUser().requestJira(
+      projectKey
+        ? route`/rest/api/3/mypermissions?permissions=EDIT_ISSUES,CREATE_ISSUES,ADMINISTER&projectKey=${projectKey}`
+        : route`/rest/api/3/mypermissions?permissions=EDIT_ISSUES,CREATE_ISSUES,ADMINISTER`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as {
+      permissions?: {
+        EDIT_ISSUES?: { havePermission?: boolean };
+        CREATE_ISSUES?: { havePermission?: boolean };
+        ADMINISTER?: { havePermission?: boolean };
       };
-      havePermission = body?.permissions?.ADMINISTER?.havePermission;
+    };
+    const perms = body?.permissions ?? {};
+    if (
+      perms.EDIT_ISSUES?.havePermission === true ||
+      perms.CREATE_ISSUES?.havePermission === true ||
+      perms.ADMINISTER?.havePermission === true
+    ) {
+      return;
     }
   } catch {
-    // Non-Jira context or dev environment without Jira permissions endpoint; allow gracefully.
-    return;
+    // Fall through to the explicit deny below.
   }
-  if (havePermission === false) {
-    throw new Error('Admin permission is required to modify Shortfall settings.');
-  }
+  throw new Error('Jira edit or create permission is required to modify shortage response workflow data.');
 }
 
 function parseDateMs(raw: string | Date | null | undefined): number | null {
@@ -118,8 +147,13 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function isPlaceholderJiraKey(key?: string | null): boolean {
+  const k = (key ?? '').trim();
+  return !k || k.startsWith('SAMPLE-') || k.startsWith('HIST-');
+}
+
 /** Shared KPI computation using 2-3 aggregate SQL queries instead of one per KPI. */
-export async function computeDashboardMetrics() {
+export async function computeDashboardMetrics(opts?: { filterForViewer?: boolean }) {
   const settings = await getSettings();
   const clinicalSpaces = settings.clinicalSpaceKeys.filter(Boolean);
   const respProj = settings.responseProjectKey?.trim() || '';
@@ -150,38 +184,19 @@ export async function computeDashboardMetrics() {
     (SELECT COUNT(DISTINCT s.shortage_key) FROM shortage s JOIN \`match\` m ON m.shortage_key = s.shortage_key AND m.superseded = 0 WHERE s.status = 'To Be Discontinued') AS discontinuedMatched,
     (SELECT COUNT(DISTINCT s.shortage_key) FROM shortage s JOIN \`match\` m ON m.shortage_key = s.shortage_key AND m.superseded = 0 WHERE s.status = 'Resolved') AS resolvedMatched,
     (SELECT COUNT(*) FROM formulary_item WHERE active = 1) AS formularyCount,
-    (SELECT COUNT(DISTINCT CONCAT(kind, ':', ref_id)) FROM impact_item WHERE ${impactWhere} AND COALESCE(hop, 1) = 1) AS directImpactItems,
-    (SELECT COUNT(DISTINCT CONCAT(kind, ':', ref_id)) FROM impact_item WHERE ${impactWhere} AND hop = 2 AND CONCAT(kind, ':', ref_id) NOT IN (SELECT CONCAT(kind, ':', ref_id) FROM impact_item WHERE ${impactWhere} AND COALESCE(hop, 1) = 1)) AS linkedImpactItems,
     (SELECT COUNT(DISTINCT r.jira_issue_key) FROM response r LEFT JOIN shortage s ON s.shortage_key = r.shortage_key WHERE COALESCE(r.state, 'open') = 'open' AND r.jira_issue_key IS NOT NULL AND r.jira_issue_key NOT LIKE 'SAMPLE-%' AND r.jira_issue_key NOT LIKE 'HIST-%' AND COALESCE(s.status, 'Current') != 'Resolved') AS openResponses,
     (SELECT COUNT(*) FROM temporary_change WHERE state IN ('open', 'reversal_open')) AS openTemporaryChanges,
     (SELECT COUNT(*) FROM temporary_change tc JOIN response r ON r.id = tc.response_id JOIN shortage s ON s.shortage_key = r.shortage_key WHERE s.status = 'Resolved' AND tc.state = 'open') AS reversalsDue,
     (SELECT COUNT(*) FROM temporary_change WHERE state = 'reversal_open') AS reversalsInProgress`;
-  const scalarParams = [...impactParams, ...impactParams, ...impactParams];
+  const scalarParams: unknown[] = [];
 
-  // 2. Single combined exposure query (clinical Confluence spaces + non-response Jira projects).
-  const pageSpaceFilter =
-    clinicalSpaces.length > 0
-      ? `space_key IN (${clinicalSpaces.map(() => '?').join(',')})`
-      : `space_key IS NOT NULL AND space_key != ''`;
-  const exposureSql = `
-    SELECT space_key AS spaceKey, COUNT(DISTINCT ref_id) AS count, 'space' AS kind
+  // 2. Single impact-row scan. Viewer-visible rows are filtered in memory and
+  // then power both impact KPIs and exposure grouping (no per-item SQL).
+  const impactRowsSql = `
+    SELECT kind, ref_id, space_key, COALESCE(hop, 1) AS hop
     FROM impact_item
-    WHERE kind = 'page' AND ${pageSpaceFilter}
-    GROUP BY space_key
-    UNION ALL
-    SELECT CONCAT('Jira: ', SUBSTRING_INDEX(ref_id, '-', 1)) AS spaceKey, COUNT(DISTINCT ref_id) AS count, 'jira' AS kind
-    FROM impact_item
-    WHERE kind = 'jira'
-      AND title NOT LIKE '[Shortage]%'
-      AND title NOT LIKE '[Owner Review]%'
-      AND title NOT LIKE '[Reversal]%'
-      ${respProj ? 'AND ref_id NOT LIKE ?' : ''}
-    GROUP BY CONCAT('Jira: ', SUBSTRING_INDEX(ref_id, '-', 1))
-    ORDER BY count DESC`;
-  const exposureParams: unknown[] = [
-    ...clinicalSpaces,
-    ...(respProj ? [`${respProj}-%`] : []),
-  ];
+    WHERE ${impactWhere}`;
+  const impactRowsParams: unknown[] = [...impactParams];
 
   const [scalarRows, exposureRows] = await Promise.all([
     query<{
@@ -196,7 +211,10 @@ export async function computeDashboardMetrics() {
       reversalsDue: number;
       reversalsInProgress: number;
     }>(scalarSql, scalarParams),
-    query<{ spaceKey: string; count: number; kind: 'space' | 'jira' }>(exposureSql, exposureParams),
+    query<{ kind: string; ref_id: string; space_key: string | null; hop: number }>(
+      impactRowsSql,
+      impactRowsParams,
+    ),
   ]);
 
   const s = scalarRows[0];
@@ -252,11 +270,38 @@ export async function computeDashboardMetrics() {
   const activeMatched = Number(s?.activeMatched ?? 0);
   const discontinuedMatched = Number(s?.discontinuedMatched ?? 0);
   const resolvedMatched = Number(s?.resolvedMatched ?? 0);
-  const directImpactItems = Number(s?.directImpactItems ?? 0);
-  const linkedImpactItems = Number(s?.linkedImpactItems ?? 0);
+  const visibleImpactRows = opts?.filterForViewer === false
+    ? exposureRows
+    : await filterVisibleImpactItems(exposureRows);
+  const directRefs = new Set<string>();
+  const secondHopRefs = new Set<string>();
+  const exposureCounts = new Map<string, { count: number; kind: 'space' | 'jira'; refs: Set<string> }>();
+  for (const row of visibleImpactRows) {
+    const ref = `${row.kind}:${row.ref_id}`;
+    if (Number(row.hop ?? 1) === 2) secondHopRefs.add(ref);
+    else directRefs.add(ref);
+
+    if (row.kind === 'page' && row.space_key) {
+      const entry = exposureCounts.get(row.space_key) ?? { count: 0, kind: 'space' as const, refs: new Set<string>() };
+      entry.refs.add(row.ref_id);
+      exposureCounts.set(row.space_key, entry);
+    } else if (row.kind === 'jira') {
+      const key = `Jira: ${row.ref_id.split('-')[0]}`;
+      const entry = exposureCounts.get(key) ?? { count: 0, kind: 'jira' as const, refs: new Set<string>() };
+      entry.refs.add(row.ref_id);
+      exposureCounts.set(key, entry);
+    }
+  }
+  for (const ref of directRefs) secondHopRefs.delete(ref);
+  const directImpactItems = directRefs.size;
+  const linkedImpactItems = secondHopRefs.size;
+  const exposureBySpace = [...exposureCounts.entries()]
+    .map(([spaceKey, entry]) => ({ spaceKey, count: entry.refs.size, kind: entry.kind }))
+    .filter((row) => row.count > 0)
+    .sort((a, b) => b.count - a.count);
 
   return {
-    settings,
+    settings: sanitizeSettingsForClient(settings),
     activeMatched,
     discontinuedMatched,
     resolvedMatched,
@@ -270,13 +315,7 @@ export async function computeDashboardMetrics() {
     reversalsDue: Number(s?.reversalsDue ?? 0),
     reversalsInProgress,
     reversalsInProgressKeys,
-    exposureBySpace: exposureRows
-      .filter((r) => r.spaceKey && Number(r.count ?? 0) > 0)
-      .map((r) => ({
-        spaceKey: r.spaceKey,
-        count: Number(r.count ?? 0),
-        kind: r.kind,
-      })),
+    exposureBySpace,
     medianResponseHours,
   };
 }
@@ -334,7 +373,7 @@ resolver.define('getDashboardData', async ({ context }: { context?: ReqContext }
     reversalsInProgressKeys: metrics.reversalsInProgressKeys,
     exposureBySpace: metrics.exposureBySpace,
     medianResponseHours: metrics.medianResponseHours,
-    settings: metrics.settings,
+    settings: sanitizeSettingsForClient(metrics.settings),
     setupComplete: metrics.settings.setupComplete,
     autoCreateResponses: metrics.settings.autoCreateResponses,
     syncLog,
@@ -404,7 +443,7 @@ resolver.define('getSetupOptions', async ({ context }: { context?: ReqContext })
   return {
     spaces,
     projects,
-    settings,
+    settings: sanitizeSettingsForClient(settings),
     formularyCount: Number(formularyRows[0]?.n ?? 0),
   };
 });
@@ -416,12 +455,12 @@ resolver.define('getSetupState', async () => {
   const formulary = await query<{ n: number }>(
     `SELECT COUNT(*) AS n FROM formulary_item WHERE active = 1`,
   );
-  return { settings, formularyCount: Number(formulary[0]?.n ?? 0) };
+  return { settings: sanitizeSettingsForClient(settings), formularyCount: Number(formulary[0]?.n ?? 0) };
 });
 
-resolver.define('saveSettings', async ({ payload }: { payload: Partial<AppSettings> }) => {
+resolver.define('saveSettings', async ({ payload }: { payload: Partial<AppSettings> & { clearOpenfdaApiKey?: boolean } }) => {
   await assertAdmin();
-  return { settings: await saveSettings(payload) };
+  return { settings: sanitizeSettingsForClient(await saveSettings(payload)) };
 });
 
 /** Import formulary rows (paste/CSV parsed client-side into FormularyItem[]). */
@@ -493,6 +532,7 @@ resolver.define('importFormulary', async ({ payload }: { payload: { items: Formu
 
 /** "Sync now" button. */
 resolver.define('startSync', async ({ context }: { context?: ReqContext }) => {
+  await assertWorkflowEditPermission();
   await captureContext(context);
   await runMigrations();
   return enqueueSync('manual');
@@ -681,9 +721,14 @@ resolver.define(
         resolved_at: string | null;
         reversal_needed: number;
         decision_summary: string | null;
+        decision_approved_by: string | null;
+        decision_approved_at: string | null;
+        decision_source_title: string | null;
+        decision_source_url: string | null;
       }>(
         `SELECT id, shortage_key, ingredient, jira_issue_key, jira_issue_id, state,
-                opened_at, resolved_at, reversal_needed, decision_summary
+                opened_at, resolved_at, reversal_needed, decision_summary,
+                decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
          FROM response
          WHERE shortage_key = ?
          ORDER BY id DESC
@@ -710,9 +755,14 @@ resolver.define(
         resolved_at: string | null;
         reversal_needed: number;
         decision_summary: string | null;
+        decision_approved_by: string | null;
+        decision_approved_at: string | null;
+        decision_source_title: string | null;
+        decision_source_url: string | null;
       }>(
         `SELECT id, shortage_key, ingredient, jira_issue_key, jira_issue_id, state,
-                opened_at, resolved_at, reversal_needed, decision_summary
+                opened_at, resolved_at, reversal_needed, decision_summary,
+                decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
          FROM response
          WHERE COALESCE(state, 'open') = 'open'
            AND jira_issue_key IS NOT NULL
@@ -738,8 +788,14 @@ resolver.define(
           state: string;
           created_at: string;
           reversed_at: string | null;
+          target_page_id: string | null;
+          target_page_title: string | null;
+          target_page_url: string | null;
+          target_owner_account_id: string | null;
+          target_owner_name: string | null;
         }>(
-          `SELECT id, response_id, description, impact_item_id, reversal_issue_key, state, created_at, reversed_at
+          `SELECT id, response_id, description, impact_item_id, reversal_issue_key, state, created_at, reversed_at,
+                  target_page_id, target_page_title, target_page_url, target_owner_account_id, target_owner_name
            FROM temporary_change
            WHERE response_id = ?
            ORDER BY id ASC`,
@@ -758,8 +814,13 @@ resolver.define(
           opened_at: string;
           resolved_at: string | null;
           decision_summary: string | null;
+          decision_approved_by: string | null;
+          decision_approved_at: string | null;
+          decision_source_title: string | null;
+          decision_source_url: string | null;
         }>(
-          `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary
+          `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary,
+                  decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
            FROM response
            WHERE LOWER(ingredient) LIKE ? AND shortage_key != ?
            ORDER BY opened_at DESC
@@ -768,19 +829,29 @@ resolver.define(
         )
       : [];
     // Filter Seen Before to the EXACT ingredient signature (so plain bupivacaine never pulls bupi+epi).
-    const pastResponses = rawPast.filter(
-      (r) =>
-        r.id !== response?.id &&
-        (!targetSig || ingredientSignature(r.ingredient) === targetSig),
-    );
+    const pastResponses = rawPast
+      .filter(
+        (r) =>
+          r.id !== response?.id &&
+          r.state === 'resolved' &&
+          ingredientSignature(r.ingredient) === targetSig,
+      )
+      .map((r) => ({
+        ...r,
+        isPlaceholderJiraKey: isPlaceholderJiraKey(r.jira_issue_key),
+      }));
+    const [visibleImpact, visibleTemporaryChanges] = await Promise.all([
+      filterVisibleImpactItems(impact),
+      filterVisibleTemporaryChanges(temporaryChanges),
+    ]);
 
     return {
       shortage,
       statusHistory,
       matches,
-      impact,
+      impact: visibleImpact,
       response,
-      temporaryChanges,
+      temporaryChanges: visibleTemporaryChanges,
       pastResponses,
       source: fdaSourceUrl(shortage?.package_ndc),
       disclaimer: OPENFDA_DISCLAIMER,
@@ -792,6 +863,7 @@ resolver.define(
 resolver.define(
   'createResponse',
   async ({ payload }: { payload: { shortageKey?: string; shortageId?: string } }) => {
+    await assertWorkflowEditPermission();
     await runMigrations();
     const key = payload?.shortageKey ?? payload?.shortageId;
     if (!key) throw new Error('shortageKey is required');
@@ -803,6 +875,7 @@ resolver.define(
 resolver.define(
   'createOwnerTasks',
   async ({ payload }: { payload: { shortageKey?: string; shortageId?: string } }) => {
+    await assertWorkflowEditPermission();
     await runMigrations();
     const key = payload?.shortageKey ?? payload?.shortageId;
     if (!key) throw new Error('shortageKey is required');
@@ -818,6 +891,7 @@ resolver.define(
   }: {
     payload: { responseId: number; description: string; impactItemId?: number | null };
   }) => {
+    await assertWorkflowEditPermission();
     await runMigrations();
     if (!payload?.responseId || !payload?.description) {
       throw new Error('responseId and description are required');
@@ -834,6 +908,7 @@ resolver.define(
 resolver.define(
   'markChangeReversed',
   async ({ payload }: { payload: { changeId: number } }) => {
+    await assertWorkflowEditPermission();
     await runMigrations();
     if (!payload?.changeId) throw new Error('changeId is required');
     await markTemporaryChangeReversed(Number(payload.changeId));
@@ -841,8 +916,63 @@ resolver.define(
   },
 );
 
+/** Capture or update the approved clinical decision for a shortage response. */
+resolver.define(
+  'saveResponseDecision',
+  async ({
+    payload,
+    context,
+  }: {
+    payload: {
+      responseId: number;
+      decisionSummary: string;
+      sourcePageTitle?: string;
+      sourcePageUrl?: string;
+    };
+    context?: ReqContext;
+  }) => {
+    await assertWorkflowEditPermission();
+    await runMigrations();
+    const responseId = Number(payload?.responseId);
+    const decisionSummary = String(payload?.decisionSummary ?? '').trim();
+    if (!responseId || !decisionSummary) {
+      throw new Error('responseId and decisionSummary are required');
+    }
+
+    let approvedBy = '';
+    try {
+      const meRes = await api.asUser().requestJira(route`/rest/api/3/myself`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (meRes.ok) {
+        const me = (await meRes.json()) as { displayName?: string; accountId?: string };
+        approvedBy = (me.displayName ?? me.accountId ?? '').trim();
+      }
+    } catch {
+      // Fall back to the invocation context below when available.
+    }
+    if (!approvedBy) approvedBy = context?.accountId ?? 'Atlassian user';
+
+    await execute(
+      `UPDATE response
+       SET decision_summary = ?, decision_approved_by = ?, decision_approved_at = NOW(),
+           decision_source_title = ?, decision_source_url = ?
+       WHERE id = ?`,
+      [
+        decisionSummary,
+        approvedBy.slice(0, 256),
+        String(payload?.sourcePageTitle ?? '').slice(0, 512) || null,
+        String(payload?.sourcePageUrl ?? '').slice(0, 1024) || null,
+        responseId,
+      ],
+    );
+    return { ok: true, approvedBy, approvedAt: new Date().toISOString() };
+  },
+);
+
 /** Open reversal tasks for any resolved responses with unreversed temporary changes. */
 resolver.define('runReversalCheck', async () => {
+  await assertWorkflowEditPermission();
   await runMigrations();
   return openReversalTasksForResolvedResponses();
 });
@@ -892,11 +1022,18 @@ resolver.define('getSyncProgress', async () => {
   };
 });
 
-/** Is this Confluence page in the impact map of an active shortage? */
-export async function getPageNoticeData(pageId: string | undefined) {
+/** Is this Confluence page affected by an active shortage or a still-unreversed workaround? */
+export async function getPageNoticeData(
+  pageId: string | undefined,
+  opts?: { skipPermissionCheck?: boolean },
+) {
   await runMigrations();
   if (!pageId) return { affected: false as const };
-  const items = await query<{
+  if (!opts?.skipPermissionCheck && !(await canViewConfluencePage(String(pageId)))) {
+    return { affected: false as const };
+  }
+
+  const pageItems = await query<{
     shortage_key: string;
     title: string;
     generic_name: string;
@@ -909,48 +1046,180 @@ export async function getPageNoticeData(pageId: string | undefined) {
             COALESCE(i.hop, 1) AS hop
      FROM impact_item i
      JOIN shortage s ON s.shortage_key = i.shortage_key
-     WHERE i.kind = 'page' AND i.ref_id = ? AND s.status IN ('Current', 'To Be Discontinued')
+     WHERE i.kind = 'page' AND i.ref_id = ?
      ORDER BY COALESCE(i.hop, 1), s.update_date DESC`,
     [String(pageId)],
   );
-  if (!items.length) return { affected: false as const };
-
-  const shortageKeys = [...new Set(items.map((i) => i.shortage_key))];
-  const placeholders = shortageKeys.map(() => '?').join(', ');
-  const respRows = await query<{ id: number; jira_issue_key: string }>(
-    `SELECT id, jira_issue_key FROM response WHERE shortage_key IN (${placeholders}) ORDER BY id DESC LIMIT 1`,
-    shortageKeys,
+  const activeShortageRows = pageItems.filter((i) =>
+    ['Current', 'To Be Discontinued'].includes(i.status),
   );
-  const resp = respRows[0];
-  const temporaryChanges = resp
-    ? await query<{
-        id: number;
-        description: string;
-        state: string;
-        reversal_issue_key: string | null;
-      }>(
-        `SELECT id, description, state, reversal_issue_key
-         FROM temporary_change
-         WHERE response_id = ?
-         ORDER BY id ASC`,
-        [resp.id],
-      )
-    : [];
+  const pageShortageKeys = new Set(pageItems.map((i) => i.shortage_key));
+  const pageIngredientSigs = new Set(
+    pageItems.map((i) => ingredientSignature(i.generic_name ?? '')).filter(Boolean),
+  );
+
+  const pendingRows = await query<{
+    id: number;
+    response_id: number;
+    description: string;
+    state: string;
+    reversal_issue_key: string | null;
+    created_at: string | null;
+    reversed_at: string | null;
+    target_page_id: string | null;
+    target_page_title: string | null;
+    target_page_url: string | null;
+    target_owner_account_id: string | null;
+    target_owner_name: string | null;
+    shortage_key: string;
+    ingredient: string | null;
+    jira_issue_key: string | null;
+    generic_name: string | null;
+    presentation: string | null;
+    package_ndc: string | null;
+    fda_status: string | null;
+  }>(
+    `SELECT tc.id, tc.response_id, tc.description, tc.state, tc.reversal_issue_key,
+            tc.created_at, tc.reversed_at, tc.target_page_id, tc.target_page_title, tc.target_page_url,
+            tc.target_owner_account_id, tc.target_owner_name,
+            r.shortage_key, r.ingredient, r.jira_issue_key,
+            s.generic_name, s.presentation, s.package_ndc, s.status AS fda_status
+     FROM temporary_change tc
+     JOIN response r ON r.id = tc.response_id
+     LEFT JOIN shortage s ON s.shortage_key = r.shortage_key
+     WHERE tc.state IN ('open', 'reversal_open')
+       AND (tc.target_page_id = ? OR tc.target_page_id IS NULL)`,
+    [String(pageId)],
+  );
+
+  const pendingChanges = pendingRows.filter((row) => {
+    if (row.target_page_id === String(pageId)) return true;
+    if (row.target_page_id) return false;
+    if (pageShortageKeys.has(row.shortage_key)) return true;
+    const sig = ingredientSignature(row.generic_name ?? row.ingredient ?? '');
+    return Boolean(sig && pageIngredientSigs.has(sig));
+  });
+
+  if (activeShortageRows.length === 0 && pendingChanges.length === 0) {
+    return { affected: false as const };
+  }
+
+  const responseIds = new Set<number>(pendingChanges.map((c) => c.response_id));
+  const responseRows = await query<{
+    id: number;
+    shortage_key: string;
+    ingredient: string;
+    jira_issue_key: string | null;
+    state: string;
+  }>(
+    `SELECT id, shortage_key, ingredient, jira_issue_key, state
+     FROM response
+     WHERE jira_issue_key IS NOT NULL
+     ORDER BY CASE WHEN COALESCE(state, 'open') IN ('pending', 'open') THEN 0 ELSE 1 END, id DESC`,
+  );
+  const activeSigs = new Set(
+    activeShortageRows.map((i) => ingredientSignature(i.generic_name ?? '')).filter(Boolean),
+  );
+  const activeShortageKeySet = new Set(activeShortageRows.map((i) => i.shortage_key));
+  for (const resp of responseRows) {
+    const sig = ingredientSignature(resp.ingredient ?? '');
+    const responseState = (resp.state ?? 'open').toLowerCase();
+    const isCurrentWorkflow = responseState === 'pending' || responseState === 'open';
+    if (
+      responseIds.has(resp.id) ||
+      (activeShortageRows.length > 0 &&
+        isCurrentWorkflow &&
+        (activeShortageKeySet.has(resp.shortage_key) || (sig && activeSigs.has(sig))))
+    ) {
+      responseIds.add(resp.id);
+    }
+  }
+
+  const responseIdList = [...responseIds];
+  let allRelatedChanges: typeof pendingChanges = [];
+  if (responseIdList.length > 0) {
+    const ph = responseIdList.map(() => '?').join(',');
+    allRelatedChanges = await query<typeof pendingChanges[number]>(
+      `SELECT tc.id, tc.response_id, tc.description, tc.state, tc.reversal_issue_key,
+              tc.created_at, tc.reversed_at, tc.target_page_id, tc.target_page_title, tc.target_page_url,
+              tc.target_owner_account_id, tc.target_owner_name,
+              r.shortage_key, r.ingredient, r.jira_issue_key,
+              s.generic_name, s.presentation, s.package_ndc, s.status AS fda_status
+       FROM temporary_change tc
+       JOIN response r ON r.id = tc.response_id
+       LEFT JOIN shortage s ON s.shortage_key = r.shortage_key
+       WHERE tc.response_id IN (${ph})
+       ORDER BY tc.id ASC`,
+      responseIdList,
+    );
+  }
+
+  const visibleRelatedChanges = await filterVisibleTemporaryChanges(allRelatedChanges);
+
+  const realResponses = responseRows
+    .filter((r) => responseIds.has(r.id))
+    .filter((r) => r.jira_issue_key && !r.jira_issue_key.startsWith('SAMPLE-') && !r.jira_issue_key.startsWith('HIST-'))
+    .map((r) => ({
+      id: r.id,
+      jiraIssueKey: r.jira_issue_key,
+      state: r.state,
+      shortageId: r.shortage_key,
+    }));
+  const responseWorkItem = realResponses[0]?.jiraIssueKey ?? null;
+  const storedSiteUrl = (await kvs.get('siteUrl')) as string | undefined;
+  const siteUrl = storedSiteUrl ? String(storedSiteUrl).replace(/\/+$/, '') : '';
+
+  const mapShortage = (i: {
+    generic_name?: string | null;
+    presentation?: string | null;
+    package_ndc?: string | null;
+    shortage_key: string;
+    status?: string | null;
+    hop?: number | null;
+  }) => ({
+    name: i.generic_name ?? '',
+    presentation: i.presentation ?? '',
+    packageNdc: i.package_ndc ?? '',
+    shortageId: i.shortage_key,
+    status: i.status ?? 'Unknown',
+    hop: Number(i.hop ?? 1),
+    source: fdaSourceUrl(i.package_ndc),
+  });
+
+  const hasActiveShortage = activeShortageRows.length > 0;
+  const resolvedFromPending = new Map<string, ReturnType<typeof mapShortage>>();
+  for (const change of pendingChanges) {
+    if (!resolvedFromPending.has(change.shortage_key)) {
+      resolvedFromPending.set(
+        change.shortage_key,
+        mapShortage({
+          generic_name: change.generic_name ?? change.ingredient,
+          presentation: change.presentation,
+          package_ndc: change.package_ndc,
+          shortage_key: change.shortage_key,
+          status: change.fda_status ?? 'Resolved',
+        }),
+      );
+    }
+  }
+
+  const shortages = hasActiveShortage
+    ? activeShortageRows.map(mapShortage)
+    : [...resolvedFromPending.values()];
 
   return {
     affected: true as const,
-    shortages: items.map((i) => ({
-      name: i.generic_name,
-      presentation: i.presentation ?? '',
-      packageNdc: i.package_ndc ?? '',
-      shortageId: i.shortage_key,
-      status: i.status,
-      hop: Number(i.hop ?? 1),
-      source: fdaSourceUrl(i.package_ndc),
-    })),
-    responseWorkItem: resp?.jira_issue_key ?? null,
-    temporaryChanges,
+    hasActiveShortage,
+    reversalPending: hasActiveShortage
+      ? pendingChanges.some((c) => c.fda_status === 'Resolved')
+      : true,
+    shortages,
+    responseWorkItem,
+    responses: realResponses,
+    temporaryChanges: hasActiveShortage ? visibleRelatedChanges : pendingChanges,
+    openTemporaryChanges: pendingChanges,
     disclaimer: OPENFDA_DISCLAIMER,
+    siteUrl,
   };
 }
 
@@ -990,8 +1259,13 @@ resolver.define(
       opened_at: string;
       resolved_at: string | null;
       decision_summary: string | null;
+      decision_approved_by: string | null;
+      decision_approved_at: string | null;
+      decision_source_title: string | null;
+      decision_source_url: string | null;
     }>(
-      `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary
+      `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary,
+              decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
        FROM response
        WHERE jira_issue_key = ?
        LIMIT 1`,
@@ -1001,7 +1275,7 @@ resolver.define(
     if (!resp) return { found: false, issueKey };
 
     const key = resp.shortage_key;
-    const [shortageRows, impact, temporaryChanges] = await Promise.all([
+    const [shortageRows, impact, temporaryChanges, ownerTasks] = await Promise.all([
       query<{
         shortage_key: string;
         generic_name: string;
@@ -1051,9 +1325,30 @@ resolver.define(
         state: string;
         created_at: string;
         reversed_at: string | null;
+        target_page_id: string | null;
+        target_page_title: string | null;
+        target_page_url: string | null;
+        target_owner_account_id: string | null;
+        target_owner_name: string | null;
       }>(
-        `SELECT id, description, impact_item_id, reversal_issue_key, state, created_at, reversed_at
+        `SELECT id, description, impact_item_id, reversal_issue_key, state, created_at, reversed_at,
+                target_page_id, target_page_title, target_page_url, target_owner_account_id, target_owner_name
          FROM temporary_change
+         WHERE response_id = ?
+         ORDER BY id ASC`,
+        [resp.id],
+      ),
+      query<{
+        id: number;
+        response_id: number;
+        owner_key: string;
+        owner_account_id: string | null;
+        owner_name: string | null;
+        jira_issue_key: string | null;
+        created_at: string | null;
+      }>(
+        `SELECT id, response_id, owner_key, owner_account_id, owner_name, jira_issue_key, created_at
+         FROM owner_task
          WHERE response_id = ?
          ORDER BY id ASC`,
         [resp.id],
@@ -1062,7 +1357,8 @@ resolver.define(
 
     const shortage = shortageRows[0] ?? null;
     const baseIng = baseIngredientName(shortage?.generic_name ?? resp.ingredient ?? '');
-    const pastResponses = baseIng
+    const targetSig = ingredientSignature(shortage?.generic_name ?? resp.ingredient ?? '');
+    const rawPastResponses = baseIng
       ? await query<{
           id: number;
           shortage_key: string;
@@ -1072,8 +1368,13 @@ resolver.define(
           opened_at: string;
           resolved_at: string | null;
           decision_summary: string | null;
+          decision_approved_by: string | null;
+          decision_approved_at: string | null;
+          decision_source_title: string | null;
+          decision_source_url: string | null;
         }>(
-          `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary
+          `SELECT id, shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary,
+                  decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
            FROM response
            WHERE LOWER(ingredient) LIKE ? AND shortage_key != ?
            ORDER BY opened_at DESC
@@ -1081,6 +1382,21 @@ resolver.define(
           [`%${baseIng.toLowerCase()}%`, key],
         )
       : [];
+    const pastResponses = rawPastResponses
+      .filter(
+        (r) =>
+          r.id !== resp.id &&
+          r.state === 'resolved' &&
+          ingredientSignature(r.ingredient ?? '') === targetSig,
+      )
+      .map((r) => ({
+        ...r,
+        isPlaceholderJiraKey: isPlaceholderJiraKey(r.jira_issue_key),
+      }));
+    const [visibleImpact, visibleTemporaryChanges] = await Promise.all([
+      filterVisibleImpactItems(impact),
+      filterVisibleTemporaryChanges(temporaryChanges),
+    ]);
 
     return {
       found: true,
@@ -1088,10 +1404,15 @@ resolver.define(
       jiraIssueKey: issueKey,
       responseState: resp.state,
       decisionSummary: resp.decision_summary ?? null,
+      decisionApprovedBy: resp.decision_approved_by ?? null,
+      decisionApprovedAt: resp.decision_approved_at ?? null,
+      decisionSourceTitle: resp.decision_source_title ?? null,
+      decisionSourceUrl: resp.decision_source_url ?? null,
       shortage,
       source: fdaSourceUrl(shortage?.package_ndc),
-      impact,
-      temporaryChanges,
+      impact: visibleImpact,
+      temporaryChanges: visibleTemporaryChanges,
+      ownerTasks,
       pastResponses,
       disclaimer: OPENFDA_DISCLAIMER,
       siteUrl,
@@ -1141,6 +1462,7 @@ async function resolveHumanConfluenceUser(
  * Batches 2nd-hop inserts and skips unchanged owner/team UPDATEs to keep SQL minimal.
  */
 resolver.define('enrichImpact', async ({ context }: { context?: ReqContext }) => {
+  await assertWorkflowEditPermission();
   resetSqlStatementCount();
   const captured = await captureContext(context);
   await runMigrations();
@@ -1405,7 +1727,7 @@ resolver.define('enrichImpact', async ({ context }: { context?: ReqContext }) =>
   }
 
   // Automatically create missing linked [Owner Review] Jira tasks for open
-  // responses now that human owners are resolved (idempotent, 1 per owner per ingredient).
+  // responses now that human owners are resolved (idempotent, 1 per owner per response episode).
   const ownerTaskSync = await syncOwnerTasksForOpenResponses({ asUser: true });
 
   return {

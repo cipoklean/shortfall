@@ -21,8 +21,8 @@ export const syncScheduled = async () => {
 };
 
 /** Async queue consumer: the actual sync + impact + response pipeline. */
-export const syncWorker = async (event: { body?: { kind?: string } }) => {
-  await runSyncJob(event?.body?.kind ?? 'scheduled');
+export const syncWorker = async (event: { body?: { kind?: string; runId?: number } }) => {
+  await runSyncJob(event?.body?.kind ?? 'scheduled', event?.body?.runId);
   return { done: true };
 };
 
@@ -36,6 +36,13 @@ export const bylineProps = async (
 ) => {
   const { getPageNoticeData } = await import('./resolvers');
   const notice = await getPageNoticeData(context?.extension?.content?.id);
+  if (notice.affected && notice.reversalPending && !notice.hasActiveShortage) {
+    const drugName = notice.shortages?.[0]?.name ?? 'shortage drug';
+    return {
+      title: `Reversal pending: ${drugName}`,
+      tooltip: 'FDA shortage resolved, but temporary workarounds on this page still need reversal',
+    };
+  }
   if (notice.affected && notice.shortages?.length) {
     return {
       title: `Shortage: ${notice.shortages[0].name}`,

@@ -13,7 +13,7 @@
 ## Why This Matters
 
 - US hospitals spent **20.2 million staff hours** and **$894 million** in labor managing drug shortages in a single year ([Vizient 2024 Drug Shortages Survey](https://newsroom.vizientinc.com/press_releases/drug-shortages-cost-hospitals-nearly-900-million-annually-in-labor-costs-new-report)).
-- Large hospitals spend up to **66 staff hours per week** hunting down affected protocols, chasing owners, and updating order sets ([ASHP 2024 National Survey](https://www.ashp.org/drug-shortages/shortage-resources/drug-shortages-survey)).
+- Large hospitals spend up to **66 staff hours per week** on overall drug-shortage mitigation work, including hunting down affected protocols, chasing owners, and updating order sets ([ASHP 2024 National Survey](https://www.ashp.org/drug-shortages/shortage-resources/drug-shortages-survey)).
 
 Shortfall uses Jira, Confluence, Teamwork Graph, Rovo, and Atlassian MCP as the hospital's institutional memory for drug shortages.
 
@@ -66,7 +66,7 @@ Shortfall runs 100% on Atlassian Forge (`nodejs24.x`, TypeScript) with **zero `@
 | **Teamwork Graph API** | `api.asUser().requestTeamworkGraph` (`src/graph.ts`) | Curated GraphQL queries (`confluencePageOwners`, `confluencePageCreator`, `confluencePageContributors`, `atlassianUserInTeams`, `atlassianTeamsBySpace`, `confluencePageLinkedConfluencePages`) resolving human owners, teams, and **2nd-hop linked protocol blast radius**, with explicit reduced-mode reporting |
 | **Rovo Agent & Skill** | `rovo:agent` (`shortage-agent`), `rovo:skill` (`drug-shortage-response`), 8 `action` modules | Rules-enforcing prompt (`src/prompts/shortage-agent.md`), 6-phase response playbook (`skills/drug-shortage-response/SKILL.md`), 6 read actions + 2 confirmation-gated write actions, plus a one-click **"Ask Shortfall in Rovo"** dashboard launcher (`rovo.open()`) |
 | **Atlassian MCP** | `rovo:mcp` (`shortfall-mcp`) + [`mcp/SKILL.md`](mcp/SKILL.md) | Exposes all 6 read actions (`get-active-shortages`, `get-shortage-impact`, `get-past-responses`, `get-response-status`, `draft-clinician-message`, `get-reversal-checklist`) to Rovo Studio and external MCP clients |
-| **Async Pipeline & Storage** | `scheduledTrigger`, `consumer`, `sql` (MySQL) + `@forge/kvs` | 17 versioned Forge SQL migrations (`migrationRunner`), 100% parameterized `sql.prepare().bindParams()`, SHA-256 FDA change detection, batched upserts, and KVS caching |
+| **Async Pipeline & Storage** | `scheduledTrigger`, `consumer`, `sql` (MySQL) + `@forge/kvs` | 32 versioned Forge SQL migrations (`migrationRunner`), 100% parameterized `sql.prepare().bindParams()`, SHA-256 FDA change detection, batched upserts, and KVS caching |
 
 ---
 
@@ -106,8 +106,8 @@ Measured live on reference demo site `one-atlas-ojjg.atlassian.net` (**v7.17.0**
 - **Ultra-low Forge SQL footprint:** Cut from ~3,200 statements/sync (initial prototype) down to **17 statements combined** for a full no-change sync + dashboard load (11 sync statements via SHA-256 FDA content-hash skip + 6 dashboard load statements via single-query aggregate KPIs and KVS-cached schema version guard).
 - **Pharmacy-grade matching:** Converts FDA 10-digit hyphenated NDCs (`4-4-2`, `5-3-2`, `5-4-1`) to HIPAA 11-digit (`5-4-2`) format, strips FDA `openfda.rxcui` SPL family contamination, enforces whole-word token boundaries (`epinephrine` != `norepinephrine`), and enforces strict single-vs-combo symmetry.
 - **Zero-lag impact discovery:** Direct Confluence v2 storage-body scan maps newly created protocol pages immediately on Load/Sync with zero CQL indexing delay, while excluding Shortfall's own Jira response project from self-matching.
-- **Clean Jira tickets:** At most 1 open `[Shortage]` work item per shorted ingredient (`Current` = High, `To Be Discontinued` = Medium, `Resolved` = no ticket), explicit `assignee: null` when unresolved (no silent fallback to a project lead), clickable ADF page & FDA links, and 1 idempotent `[Owner Review]` task per human owner per ingredient connected via real Jira `Relates` issue links.
-- **Offline test suite:** **49/49 Vitest unit tests** across 4 test files running strictly offline against saved openFDA and RxNav fixtures (`test/fixtures/`).
+- **Clean Jira tickets:** At most 1 open `[Shortage]` work item per shorted ingredient (`Current` = High, `To Be Discontinued` = Medium, `Resolved` = no ticket), explicit `assignee: null` when unresolved (no silent fallback to a project lead), clickable ADF page & FDA links, and 1 idempotent `[Owner Review]` task per human owner per response episode connected via real Jira `Relates` issue links.
+- **Offline test suite:** **79/79 Vitest unit tests** across 7 test files running strictly offline against saved openFDA/RxNav fixtures (`test/fixtures/`) and mocked Atlassian/API failure modes.
 
 ---
 
@@ -118,24 +118,25 @@ manifest.yml                     Forge modules, scopes, and external egress (api
 src/
   index.ts                       Forge function entry points (UI resolver, trigger, queue worker, actions, byline)
   fda.ts                         Paged openFDA shortages client (exponential backoff, timeout, optional API key)
-  rxnav.ts                       NLM RxNav client with KVS cache and bounded concurrency
+  rxnav.ts                       NLM RxNav client with KVS cache, bounded concurrency, and retry-safe error handling
   match.ts                       Pure deterministic matcher (11-digit HIPAA NDC, RxNorm IN, strict combo symmetry)
   sync.ts                        Scheduled/manual async sync pipeline (SHA-256 skip, batched upserts, stale-lock recovery)
   impact.ts                      Direct Confluence v2 page scan + Jira JQL impact mapper (excludes response project)
   graph.ts                       Teamwork Graph curated queries (owners, creator, contributors, teams, 2nd-hop pages)
   respond.ts                     Jira responses, ADF builders, Relates links, per-owner tasks, reversal & cleanup
+  permissions.ts                 Fail-closed viewer filtering for restricted Confluence pages and Jira issues
   actions.ts                     8 Rovo action handlers (6 read / MCP tools + 2 write tools; human status labels)
   resolvers.ts                   Custom UI resolvers (dashboard, setup wizard, detail drawer, panel, byline, enrich)
-  sample.ts                      Idempotent Sample Hospital loader/remover (SHOSP + 10 pages + 12 surgical drugs)
-  settings.ts                    KVS-backed site settings (autoCreateResponses defaults false)
-  storage/schema.ts              17 versioned Forge SQL migrations + parameterized query/execute helpers
+  sample.ts                      Idempotent Sample Hospital loader/remover (protected SHOSP/SHOSPDEMO space, 10 pages, 12 drugs)
+  settings.ts                    KVS-backed site settings (autoCreateResponses defaults false; FDA key stays server-side)
+  storage/schema.ts              32 versioned Forge SQL migrations + parameterized query/execute helpers
   webtrigger.ts                  Sealed dev diagnostic endpoints (HTTP 404 unless SHORTFALL_DIAG_TOKEN is set)
   prompts/shortage-agent.md      Rovo agent system instructions
 skills/drug-shortage-response/   Rovo skill 6-phase response playbook (SKILL.md)
 mcp/SKILL.md                     Standalone MCP skill guide for Rovo Studio and external MCP clients
 ui/                              Custom UI source bundled via esbuild -> static/ (dashboard, issue-panel, byline)
 scripts/cleanup-demo.ts          Safe dry-run-by-default cleanup CLI for demo Jira response projects
-test/                            49 offline Vitest unit tests + real openFDA / RxNav fixtures
+test/                            79 offline Vitest unit tests + real openFDA / RxNav fixtures
 landing/                         Zero-dependency static site (/, /setup, /privacy, /support) with live FDA counter
 docs/                            JUDGES.md, DEVPOST.md, VIDEO_SCRIPT.md
 ```
@@ -151,7 +152,7 @@ npm install
 npm run ui:build        # bundle Custom UI resources (ui/ -> static/)
 npm run build           # TypeScript typecheck (tsc --noEmit)
 npm run lint            # ESLint (src + test)
-npm test                # 49 offline Vitest tests against saved fixtures
+npm test                # 79 offline Vitest tests against saved fixtures
 forge lint              # validate Forge manifest & Rovo skill/MCP config
 forge deploy -e development --non-interactive
 forge install --demo-site -p Jira -e development --upgrade --non-interactive

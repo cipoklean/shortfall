@@ -50,10 +50,14 @@ Confluence both present.
   `confluencePageLinkedConfluencePages`, `atlassianTeamsBySpace`,
   `atlassianUserInTeams`) to map owners, teams, and linked 2nd-hop pages.
 - Open the Jira response work item → the panel lists affected pages,
-  per-owner Jira tasks, earlier decisions, and the **Temporary Changes &
-  Reversal Checklist** where workarounds can be logged and checked off.
+  linked per-owner Jira review tasks, earlier decisions, an **Approved
+  Clinical Decision** capture form with source-page attribution, and the
+  **Temporary Changes & Reversal Checklist** where page-bound workarounds can
+  be logged and checked off.
 - Open an affected Confluence page → the byline shows a shortage notice
-  linking straight to the Jira response.
+  linking straight to the Jira response. After FDA resolution, a distinct
+  **Reversal pending** notice stays visible until the temporary changes are
+  confirmed reversed.
 - **Rovo Chat — IMPORTANT: select the `Shortfall` agent (do not use the
   default generic Rovo agent).** Either click **"Ask Shortfall in Rovo"** in
   the Shortfall dashboard header (launches the `Shortfall` Forge agent
@@ -69,7 +73,8 @@ Confluence both present.
   actions as tools for custom agents, and `mcp/SKILL.md` provides a
   standalone skill definition for external MCP clients.
 - Mark a shortage resolved (or wait for FDA to) → reversal tasks open per
-  tracked temporary change and the page notices clear.
+  tracked temporary change; page notices remain as **Reversal pending** until
+  each workaround is confirmed reversed.
 - Leave a Teamwork Graph scope off → the dashboard runs in reduced mode and
   lists exactly what it cannot read.
 

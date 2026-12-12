@@ -32,9 +32,10 @@ interface MockState {
     id: number;
     shortage_key: string;
     ingredient: string;
-    jira_issue_key: string;
-    jira_issue_id: string;
+    jira_issue_key: string | null;
+    jira_issue_id: string | null;
     state: string;
+    active_slot?: string | null;
   }[];
   ownerTasks: {
     id: number;
@@ -143,6 +144,7 @@ vi.mock('@forge/api', () => ({
   route: (strings: TemplateStringsArray, ...vals: unknown[]) => ({
     value: strings.reduce((acc, s, i) => acc + s + (vals[i] ?? ''), ''),
   }),
+  assumeTrustedRoute: (value: string) => ({ value }),
 }));
 
 vi.mock('@forge/kvs', () => ({
@@ -175,15 +177,30 @@ async function handleMockSql(stmt: string, params: unknown[]) {
     const row = mockState.shortages.get(String(params[0]));
     return { rows: row ? [{ status: row.status, generic_name: row.generic_name }] : [] };
   }
+  if (s.startsWith('SELECT id FROM response WHERE active_slot = ?')) {
+    const slot = String(params[0]);
+    return {
+      rows: mockState.responses.filter(
+        (r) => r.active_slot === slot && r.state === 'pending' && !r.jira_issue_key,
+      ),
+    };
+  }
   if (s.startsWith('SELECT id, jira_issue_key FROM response WHERE shortage_key = ?')) {
     const key = String(params[0]);
     return {
-      rows: mockState.responses.filter((r) => r.shortage_key === key && r.state === 'open'),
+      rows: mockState.responses.filter(
+        (r) => r.shortage_key === key && ['pending', 'open'].includes(r.state),
+      ),
     };
   }
   if (s.startsWith('SELECT id, ingredient, jira_issue_key FROM response WHERE COALESCE(state')) {
     return {
-      rows: mockState.responses.filter((r) => r.state === 'open'),
+      rows: mockState.responses.filter(
+        (r) => ['pending', 'open'].includes(r.state)
+          && r.jira_issue_key
+          && !r.jira_issue_key.startsWith('SAMPLE-')
+          && !r.jira_issue_key.startsWith('HIST-'),
+      ),
     };
   }
   if (s.startsWith('SELECT ingredient FROM response WHERE COALESCE(state')) {
@@ -207,30 +224,35 @@ async function handleMockSql(stmt: string, params: unknown[]) {
     const key = String(params[0]);
     return { rows: mockState.impacts.filter((i) => i.shortage_key === key) };
   }
-  if (s.startsWith('SELECT jira_issue_key FROM owner_task WHERE ingredient_key = ? AND owner_key = ?')) {
-    const [ing, owner] = params;
+  if (s.startsWith('SELECT jira_issue_key FROM owner_task WHERE response_id = ?')) {
+    const [responseId, owner] = params;
     return {
       rows: mockState.ownerTasks.filter(
-        (t) => t.ingredient_key === String(ing) && t.owner_key === String(owner),
+        (t) => t.response_id === Number(responseId) && t.owner_key === String(owner),
       ),
     };
   }
   if (s.startsWith('INSERT INTO response')) {
+    const slot = String(params[2]);
+    if (mockState.responses.some((r) => r.active_slot === slot && ['pending', 'open'].includes(r.state))) {
+      throw new Error('Duplicate entry for active_slot');
+    }
     const id = mockState.nextRespId++;
     mockState.responses.push({
       id,
       shortage_key: String(params[0]),
       ingredient: String(params[1]),
-      jira_issue_key: String(params[2]),
-      jira_issue_id: String(params[3]),
-      state: 'open',
+      jira_issue_key: null,
+      jira_issue_id: null,
+      state: 'pending',
+      active_slot: slot,
     });
     return { rows: [{ insertId: id }] };
   }
   if (s.startsWith('INSERT IGNORE INTO owner_task')) {
     const ing = String(params[1]);
     const owner = String(params[2]);
-    if (!mockState.ownerTasks.some((t) => t.ingredient_key === ing && t.owner_key === owner)) {
+    if (!mockState.ownerTasks.some((t) => t.response_id === Number(params[0]) && t.owner_key === owner)) {
       mockState.ownerTasks.push({
         id: mockState.nextOwnerTaskId++,
         response_id: Number(params[0]),
@@ -243,10 +265,30 @@ async function handleMockSql(stmt: string, params: unknown[]) {
     }
     return { rows: [] };
   }
+  if (s.startsWith('UPDATE response SET jira_issue_key')) {
+    const id = Number(params[2]);
+    const row = mockState.responses.find((r) => r.id === id);
+    if (row) {
+      row.jira_issue_key = String(params[0]);
+      row.jira_issue_id = String(params[1]);
+      row.state = 'open';
+    }
+    return { rows: [] };
+  }
+  if (s.startsWith('DELETE FROM response WHERE id = ?')) {
+    const id = Number(params[0]);
+    mockState.responses = mockState.responses.filter(
+      (r) => !(r.id === id && r.state === 'pending' && !r.jira_issue_key),
+    );
+    return { rows: [] };
+  }
   if (s.startsWith("UPDATE response SET state = 'superseded'")) {
     const id = Number(params[0]);
     const row = mockState.responses.find((r) => r.id === id);
-    if (row) row.state = 'superseded';
+    if (row) {
+      row.state = 'superseded';
+      row.active_slot = null;
+    }
     return { rows: [] };
   }
   if (s.startsWith('SELECT id, jira_issue_key FROM response WHERE jira_issue_key IS NOT NULL')) {
@@ -287,7 +329,7 @@ import {
   FDA_HUMAN_SHORTAGES_URL,
 } from '../src/respond';
 
-describe('respond — priority, ADF links, per-ingredient cap, owner-task dedup, cleanup', () => {
+describe('respond — priority, ADF links, per-ingredient response cap, per-response owner-task dedup, cleanup', () => {
   beforeEach(() => {
     resetState();
     vi.clearAllMocks();
@@ -333,7 +375,7 @@ describe('respond — priority, ADF links, per-ingredient cap, owner-task dedup,
     expect(mockState.responses).toHaveLength(3);
   });
 
-  it('creates at most 1 owner task per owner per ingredient, links it via real issueLink, and sets priority + assignee', async () => {
+  it('creates at most 1 owner task per owner per response episode, links it via real issueLink, and sets priority + assignee', async () => {
     const key = 'ndc:66794022941';
     mockState.shortages.set(key, {
       shortage_key: key,

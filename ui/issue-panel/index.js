@@ -66,17 +66,33 @@ function statusSticker(status) {
 
 function formatDateTime(val) {
   if (!val) return '—';
-  const str = String(val);
-  const d = new Date(str);
-  if (Number.isNaN(d.getTime())) return str;
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+  const raw = String(val).trim();
+  // Convert MySQL UTC 'YYYY-MM-DD HH:MM:SS' to ISO UTC before rendering in viewer's local timezone.
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : raw;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
 }
 
 function isSecondHop(item) {
   if (Number(item?.hop) === 2) return true;
   const via = String(item?.found_via ?? item?.foundVia ?? '').toLowerCase();
   return via.includes('graph') || via.includes('2nd') || via.includes('second') || via.includes('linked');
+}
+
+
+function isPlaceholderJiraKey(key) {
+  const k = String(key ?? '').trim();
+  return !k || k.startsWith('SAMPLE-') || k.startsWith('HIST-');
 }
 
 function renderImpactItems(items, isGraph) {
@@ -162,9 +178,71 @@ function render(data) {
       }`;
   }
 
-  // Temporary Changes & Reversal
   const resp = data.response ?? null;
   const responseId = resp?.id ?? data.responseId ?? null;
+
+  // Linked owner review tasks
+  const ownerTasks = Array.isArray(data.ownerTasks) ? data.ownerTasks : [];
+  const ownerTasksHtml = ownerTasks.length
+    ? `<ul class="list">${ownerTasks
+        .map((task) => {
+          const key = task.jira_issue_key ?? task.jiraIssueKey ?? '';
+          const keyHtml = key && !isPlaceholderJiraKey(key)
+            ? `<a class="chip-issue" href="${esc(jiraIssueUrl(key))}">${esc(key)}</a>`
+            : '<span class="chip-meta">No Jira task</span>';
+          return `<li class="item">
+            <div class="item-top">${keyHtml}<span class="chip-meta">Owner review</span></div>
+            <div class="item-meta">
+              <span>Owner: <strong>${esc(task.owner_name ?? task.ownerName ?? 'Unassigned')}</strong></span>
+              ${task.created_at ? `<span>Created <span class="mono">${esc(formatDateTime(task.created_at))}</span></span>` : ''}
+            </div>
+          </li>`;
+        })
+        .join('')}</ul>`
+    : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12px;">No owner review tasks linked yet.</p>';
+
+  // Approved clinical decision capture
+  const decisionSummary = data.decisionSummary ?? data.decision_summary ?? '';
+  const decisionApprovedBy = data.decisionApprovedBy ?? data.decision_approved_by ?? '';
+  const decisionApprovedAt = data.decisionApprovedAt ?? data.decision_approved_at ?? '';
+  const decisionSourceTitle = data.decisionSourceTitle ?? data.decision_source_title ?? '';
+  const decisionSourceUrl = data.decisionSourceUrl ?? data.decision_source_url ?? '';
+  const impactPages = impact.filter((i) => i.kind === 'page');
+  const impactPageOptions = impactPages
+    .map((i) => `<option value="${esc(i.id)}" data-title="${esc(i.title)}" data-url="${esc(resolveUrl(i.url))}">${esc(i.title)}</option>`)
+    .join('');
+  const decisionSourceMatchesImpactPage = Boolean(
+    decisionSourceUrl && impactPages.some((i) => resolveUrl(i.url) === resolveUrl(decisionSourceUrl)),
+  );
+  const decisionPageOptions = impactPages
+    .map((i) => {
+      const selected = decisionSourceUrl && resolveUrl(i.url) === resolveUrl(decisionSourceUrl) ? 'selected' : '';
+      return `<option value="${esc(i.id)}" data-title="${esc(i.title)}" data-url="${esc(resolveUrl(i.url))}" ${selected}>${esc(i.title)}</option>`;
+    })
+    .join('');
+  const decisionCurrentHtml = decisionSummary
+    ? `<div class="item" style="margin-bottom:8px;">
+        <div style="font-size:12.5px;line-height:1.45;">${esc(decisionSummary)}</div>
+        <div class="item-meta" style="margin-top:5px;">
+          ${decisionApprovedBy ? `<span>Approved by <strong>${esc(decisionApprovedBy)}</strong></span>` : ''}
+          ${decisionApprovedAt ? `<span><span class="mono">${esc(formatDateTime(decisionApprovedAt))}</span></span>` : ''}
+          ${decisionSourceUrl ? `<a href="${esc(resolveUrl(decisionSourceUrl))}">${esc(decisionSourceTitle || 'Source page')} &rarr;</a>` : ''}
+        </div>
+      </div>`
+    : '<p style="margin:0 0 8px;color:var(--sf-text-subtlest);font-size:12px;">No approved clinical decision recorded yet.</p>';
+  const decisionFormHtml = responseId != null
+    ? `<form id="decision-form" data-response-id="${esc(responseId)}" style="display:grid;gap:6px;margin-top:8px;">
+        <textarea id="decision-input" class="input" rows="3" placeholder="Approved clinical decision summary…" aria-label="Approved clinical decision summary" required>${esc(decisionSummary)}</textarea>
+        <select id="decision-source-page" class="input" aria-label="Source Confluence page">
+          <option value="">No source page</option>
+          ${decisionPageOptions}
+        </select>
+        <input type="url" id="decision-source-url" class="input" placeholder="Or paste a Confluence page URL" value="${esc(decisionSourceUrl && !decisionSourceMatchesImpactPage ? decisionSourceUrl : '')}">
+        <button type="submit" class="btn btn-primary">Save approved decision</button>
+      </form>`
+    : '';
+
+  // Temporary Changes & Reversal
   const tempChanges = Array.isArray(data.temporaryChanges) ? data.temporaryChanges : [];
   const tempHtml = tempChanges.length
     ? `<ul class="list">${tempChanges
@@ -186,8 +264,10 @@ function render(data) {
               <div class="item-meta">
                 <span>Logged <span class="mono">${esc(formatDateTime(tc.created_at))}</span></span>
                 ${tc.reversed_at ? `<span>Reversed <span class="mono">${esc(formatDateTime(tc.reversed_at))}</span></span>` : ''}
+                ${tc.target_page_title ? `<span>Page: <strong>${esc(tc.target_page_title)}</strong></span>` : ''}
+                ${tc.target_owner_name ? `<span>Owner: <strong>${esc(tc.target_owner_name)}</strong></span>` : ''}
                 ${
-                  tc.reversal_issue_key
+                  tc.reversal_issue_key && !isPlaceholderJiraKey(tc.reversal_issue_key)
                     ? `<a class="chip-issue" href="${esc(jiraIssueUrl(tc.reversal_issue_key))}">Reversal: ${esc(tc.reversal_issue_key)}</a>`
                     : ''
                 }
@@ -201,6 +281,10 @@ function render(data) {
     responseId != null
       ? `<form id="temp-form" class="inline-form" data-response-id="${esc(responseId)}">
           <input type="text" id="temp-input" class="input" placeholder="Log temporary change for reversal tracking…" aria-label="Temporary change description" required>
+          <select id="temp-impact-select" class="input" style="flex:0 1 220px;" aria-label="Affected Confluence page">
+            <option value="">General / not page-specific</option>
+            ${impactPageOptions}
+          </select>
           <button type="submit" class="btn btn-primary">+ Log change</button>
         </form>`
       : '';
@@ -209,12 +293,21 @@ function render(data) {
   const past = Array.isArray(data.pastResponses) ? data.pastResponses : [];
   const pastHtml = past.length
     ? `<ul class="list">${past
-        .map(
-          (p) => `
+        .map((p) => {
+          const key = p.jira_issue_key ?? p.jiraIssueKey ?? '';
+          const placeholder = p.isPlaceholderJiraKey || isPlaceholderJiraKey(key);
+          const keyHtml = placeholder
+            ? `<span class="chip-meta">Sample / historical record</span>`
+            : `<a class="chip-issue" href="${esc(jiraIssueUrl(key))}">${esc(key)}</a>`;
+          const srcTitle = p.decision_source_title ?? p.decisionSourceTitle ?? '';
+          const srcUrl = p.decision_source_url ?? p.decisionSourceUrl ?? '';
+          const approvedBy = p.decision_approved_by ?? p.decisionApprovedBy ?? '';
+          const approvedAt = p.decision_approved_at ?? p.decisionApprovedAt ?? '';
+          return `
           <li class="item">
             <div class="item-top">
               <div style="display:flex;align-items:center;gap:6px;">
-                <a class="chip-issue" href="${esc(jiraIssueUrl(p.jira_issue_key))}">${esc(p.jira_issue_key)}</a>
+                ${keyHtml}
                 ${p.ingredient ? `<span class="mono" style="font-size:11px;color:var(--sf-text-subtle);">${esc(p.ingredient)}</span>` : ''}
               </div>
               <span class="chip-meta">${esc(p.state || 'closed')}</span>
@@ -222,12 +315,15 @@ function render(data) {
             <div class="item-meta">
               <span>Opened <span class="mono">${esc(formatDateTime(p.opened_at))}</span></span>
               ${p.resolved_at ? `<span>Resolved <span class="mono">${esc(formatDateTime(p.resolved_at))}</span></span>` : ''}
+              ${approvedBy ? `<span>Approved by <strong>${esc(approvedBy)}</strong></span>` : ''}
+              ${approvedAt ? `<span class="mono">${esc(formatDateTime(approvedAt))}</span>` : ''}
+              ${srcUrl ? `<a href="${esc(resolveUrl(srcUrl))}">${esc(srcTitle || 'Source page')} &rarr;</a>` : ''}
             </div>
             <p style="margin:5px 0 0;font-size:12px;">${esc(p.decision_summary || 'No decision summary recorded.')}</p>
-          </li>`,
-        )
+          </li>`;
+        })
         .join('')}</ul>`
-    : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12px;">No prior responses recorded for this ingredient.</p>';
+    : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12px;">No prior resolved responses recorded for this exact ingredient.</p>';
 
   const noticeHtml = flashMessage
     ? `<div class="notice-bar ${flashMessage.isError ? 'is-error' : ''}" role="status">${esc(flashMessage.text)}</div>`
@@ -258,6 +354,17 @@ function render(data) {
     <section class="section">
       <div class="section-head"><span>Impact Map</span><span class="mono">${impact.length}</span></div>
       ${impactHtml}
+    </section>
+
+    <section class="section">
+      <div class="section-head"><span>Linked Owner Review Tasks</span><span class="mono">${ownerTasks.length}</span></div>
+      ${ownerTasksHtml}
+    </section>
+
+    <section class="section">
+      <div class="section-head"><span>Approved Clinical Decision</span></div>
+      ${decisionCurrentHtml}
+      ${decisionFormHtml}
     </section>
 
     <section class="section">
@@ -296,6 +403,46 @@ el.addEventListener('click', async (e) => {
 });
 
 el.addEventListener('submit', async (e) => {
+  const form = e.target.closest('#decision-form');
+  if (!form) return;
+  e.preventDefault();
+  const input = document.getElementById('decision-input');
+  const decisionSummary = input?.value.trim();
+  if (!decisionSummary) return;
+  const responseId = Number(form.dataset.responseId);
+  const select = document.getElementById('decision-source-page');
+  const selected = select?.selectedOptions?.[0];
+  const manualUrl = document.getElementById('decision-source-url')?.value.trim() ?? '';
+  const sourcePageUrl = manualUrl || selected?.dataset?.url || undefined;
+  const sourcePageTitle = manualUrl
+    ? manualUrl
+    : selected?.dataset?.title || undefined;
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+  }
+  try {
+    await invoke('saveResponseDecision', {
+      responseId,
+      decisionSummary,
+      sourcePageTitle,
+      sourcePageUrl,
+    });
+    flashMessage = { text: 'Approved clinical decision saved.', isError: false };
+    await loadPanel();
+  } catch (err) {
+    flashMessage = { text: `Could not save decision: ${err?.message ?? err}`, isError: true };
+    await loadPanel().catch(() => {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Save approved decision';
+      }
+    });
+  }
+});
+
+el.addEventListener('submit', async (e) => {
   const form = e.target.closest('#temp-form');
   if (!form) return;
   e.preventDefault();
@@ -303,21 +450,25 @@ el.addEventListener('submit', async (e) => {
   const description = input?.value.trim();
   if (!description) return;
   const responseId = Number(form.dataset.responseId);
+  const impactItemIdRaw = document.getElementById('temp-impact-select')?.value ?? '';
+  const impactItemId = impactItemIdRaw ? Number(impactItemIdRaw) : null;
   const btn = form.querySelector('button[type="submit"]');
   if (btn) {
     btn.disabled = true;
     btn.textContent = 'Logging…';
   }
   try {
-    await invoke('addTemporaryChange', { responseId, description });
+    await invoke('addTemporaryChange', { responseId, description, impactItemId });
     flashMessage = { text: 'Temporary change logged for reversal tracking.', isError: false };
     await loadPanel();
   } catch (err) {
     flashMessage = { text: `Could not log change: ${err?.message ?? err}`, isError: true };
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '+ Log change';
-    }
+    await loadPanel().catch(() => {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '+ Log change';
+      }
+    });
   }
 });
 

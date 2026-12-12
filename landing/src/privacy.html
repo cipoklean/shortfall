@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy — Shortfall</title>
-<meta name="description" content="What data Shortfall reads, stores and sends. It collects no patient data and sends nothing about your site to outside hosts.">
+<meta name="description" content="What data Shortfall reads, stores and sends. It collects no patient data and sends only public drug names, ingredient names and NDCs to public drug-data services.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/css/site.css">
 </head>
@@ -56,7 +56,7 @@
     </ul>
 
     <h2>What the app sends</h2>
-    <p><strong>Nothing about your site leaves it.</strong> The only external hosts the app can reach are the two public drug-data services above, declared in its manifest. No analytics, no tracking, no telemetry to us. This website itself sets no cookies and runs no tracking scripts.</p>
+    <p><strong>No patient data, Confluence page content, Jira issues or user data is sent externally.</strong> To normalize your formulary, Shortfall sends only public drug names, ingredient names and package NDCs from that formulary to NLM RxNav (<code>rxnav.nlm.nih.gov</code>). FDA shortage data is fetched from <code>api.fda.gov</code>; if you configure an optional openFDA API key, that key is sent only to <code>api.fda.gov</code> with those FDA requests and is never returned to browsers or sent elsewhere. Those are the only external hosts the app can reach, declared in its manifest. No analytics, no tracking, no telemetry to us. This website itself sets no cookies and runs no tracking scripts.</p>
 
     <h2>Writes</h2>
     <p>Creating Jira work items, tasks or page notices happens automatically only if your admin enabled it in settings. Agent-initiated writes always ask for confirmation first.</p>

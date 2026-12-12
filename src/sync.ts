@@ -20,6 +20,7 @@ import { runImpactMapping } from './impact';
 import {
   createResponsesForNewMatches,
   openReversalTasks,
+  openReversalTasksForResolvedResponses,
   closeSupersededResponses,
   syncOwnerTasksForOpenResponses,
 } from './respond';
@@ -69,20 +70,46 @@ function parseHistory(raw: string | null | undefined): StatusTransition[] {
   }
 }
 
-async function startSyncRun(kind: string): Promise<number> {
+function isDuplicateKeyError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+  return msg.includes('duplicate') || msg.includes('unique constraint') || msg.includes('1062');
+}
+
+async function clearStaleSyncLocks(): Promise<void> {
+  await execute(
+    `UPDATE sync_run
+     SET state = 'error', active_lock = NULL, finished_at = NOW(), result = 'Stale lock cleared (>20m)'
+     WHERE state IN ('queued', 'running') AND started_at < NOW() - INTERVAL 20 MINUTE`,
+  );
+}
+
+async function insertSyncRun(kind: string, state: 'queued' | 'running'): Promise<number> {
   recordSqlStatement();
   const res = await sql
     .prepare<UpdateQueryResponse>(
-      `INSERT INTO sync_run (kind, state, started_at) VALUES (?, 'running', NOW())`,
+      `INSERT INTO sync_run (kind, state, active_lock, started_at) VALUES (?, ?, 'singleton', NOW())`,
     )
-    .bindParams(kind)
+    .bindParams(kind, state)
     .execute();
   const id = extractInsertId(res.rows);
   if (id) return id;
   const lookup = await query<{ id: number }>(
-    `SELECT id FROM sync_run WHERE state = 'running' ORDER BY id DESC LIMIT 1`,
+    `SELECT id FROM sync_run WHERE state = ? ORDER BY id DESC LIMIT 1`,
+    [state],
   );
   return lookup[0]?.id ?? 0;
+}
+
+async function startSyncRun(kind: string, runId?: number): Promise<number> {
+  if (runId) {
+    await execute(
+      `UPDATE sync_run SET state = 'running', started_at = NOW() WHERE id = ? AND state = 'queued'`,
+      [runId],
+    );
+    return runId;
+  }
+  await clearStaleSyncLocks();
+  return insertSyncRun(kind, 'running');
 }
 
 async function updateSyncRun(
@@ -109,7 +136,9 @@ async function updateSyncRun(
   }
   if (!sets.length) return;
   const finishedClause =
-    patch.state === 'done' || patch.state === 'error' ? ', finished_at = NOW()' : '';
+    patch.state === 'done' || patch.state === 'error'
+      ? ', finished_at = NOW(), active_lock = NULL'
+      : '';
   params.push(id);
   await execute(`UPDATE sync_run SET ${sets.join(', ')}${finishedClause} WHERE id = ?`, params);
 }
@@ -122,16 +151,23 @@ export async function enqueueSync(
   kind: 'scheduled' | 'manual' | 'impact',
 ): Promise<{ queued: boolean }> {
   await runMigrations();
-  await execute(
-    `UPDATE sync_run
-     SET state = 'error', finished_at = NOW(), result = 'Stale lock cleared (>20m)'
-     WHERE state = 'running' AND started_at < NOW() - INTERVAL 20 MINUTE`,
-  );
-  const running = await query<{ id: number }>(
-    `SELECT id FROM sync_run WHERE state = 'running' LIMIT 1`,
-  );
-  if (running.length) return { queued: false };
-  await syncQueue.push({ body: { kind } });
+  await clearStaleSyncLocks();
+  let runId: number;
+  try {
+    runId = await insertSyncRun(kind, 'queued');
+  } catch (err) {
+    if (isDuplicateKeyError(err)) return { queued: false };
+    throw err;
+  }
+  try {
+    await syncQueue.push({ body: { kind, runId } });
+  } catch (err) {
+    await execute(
+      `UPDATE sync_run SET state = 'error', active_lock = NULL, finished_at = NOW(), result = ? WHERE id = ?`,
+      [`Queue push failed: ${String(err).slice(0, 500)}`, runId],
+    );
+    throw err;
+  }
   return { queued: true };
 }
 
@@ -165,20 +201,22 @@ async function loadFormulary(): Promise<FormularyItem[]> {
 async function buildIngredientIndex(
   records: { openfda?: { rxcui?: string[] } }[],
   rxnav: RxNavClient,
-): Promise<IngredientIndex> {
+): Promise<{ index: IngredientIndex; failedRxcuis: number }> {
   const index: IngredientIndex = new Map();
   const rxcuis = new Set<string>();
   for (const r of records) {
     for (const c of r.openfda?.rxcui ?? []) rxcuis.add(c);
   }
+  let failedRxcuis = 0;
   await mapWithConcurrency([...rxcuis], RXNAV_CONCURRENCY, async (rxcui) => {
     try {
       index.set(rxcui, await rxnav.ingredientsForRxcui(rxcui));
     } catch {
-      index.set(rxcui, []);
+      // Do not cache or persist failure as an empty ingredient list; retry on the next sync.
+      failedRxcuis++;
     }
   });
-  return index;
+  return { index, failedRxcuis };
 }
 
 /** Compute a deterministic content hash across all fetched FDA records. */
@@ -188,7 +226,7 @@ function computeFdaSweepHash(deduped: Map<string, FdaShortageRecord>): string {
   for (const key of sortedKeys) {
     const r = deduped.get(key)!;
     hash.update(
-      `${key}|${r.status ?? ''}|${r.presentation ?? ''}|${r.package_ndc ?? ''}|${r.dosage_form ?? ''}|${r.company_name ?? ''}|${r.availability ?? ''}|${r.update_date ?? ''}|${r.discontinued_date ?? ''}|${r.contact_info ?? ''}|${r.related_info ?? ''}\n`,
+      `${key}|${r.generic_name ?? ''}|${r.status ?? ''}|${r.presentation ?? ''}|${r.package_ndc ?? ''}|${r.dosage_form ?? ''}|${r.company_name ?? ''}|${r.availability ?? ''}|${r.update_date ?? ''}|${r.discontinued_date ?? ''}|${r.contact_info ?? ''}|${r.related_info ?? ''}\n`,
     );
   }
   return hash.digest('hex');
@@ -222,13 +260,22 @@ async function upsertShortages(
 
   const existingRows = await query<{
     shortage_key: string;
+    generic_name: string | null;
     status: string | null;
     presentation: string | null;
+    package_ndc: string | null;
+    dosage_form: string | null;
+    company_name: string | null;
     availability: string | null;
     update_date: string | null;
+    discontinued_date: string | null;
+    contact_info: string | null;
+    related_info: string | null;
     status_history: string | null;
   }>(
-    `SELECT shortage_key, status, presentation, availability, update_date, status_history FROM shortage`,
+    `SELECT shortage_key, generic_name, status, presentation, package_ndc, dosage_form,
+            company_name, availability, update_date, discontinued_date, contact_info, related_info, status_history
+     FROM shortage`,
   );
   const existingMap = new Map(existingRows.map((r) => [r.shortage_key, r]));
 
@@ -253,10 +300,17 @@ async function upsertShortages(
       newKeys.push(key);
     } else {
       const unchanged =
+        (prevRow.generic_name ?? '') === trunc(r.generic_name, 512) &&
         (prevRow.status ?? '') === nextStatus &&
         (prevRow.presentation ?? '') === trunc(r.presentation, 512) &&
+        (prevRow.package_ndc ?? '') === trunc(r.package_ndc, 32) &&
+        (prevRow.dosage_form ?? '') === trunc(r.dosage_form, 128) &&
+        (prevRow.company_name ?? '') === trunc(r.company_name, 256) &&
         (prevRow.availability ?? '') === trunc(r.availability, 128) &&
-        (prevRow.update_date ?? '') === trunc(r.update_date, 32);
+        (prevRow.update_date ?? '') === trunc(r.update_date, 32) &&
+        (prevRow.discontinued_date ?? '') === trunc(r.discontinued_date, 32) &&
+        (prevRow.contact_info ?? '') === trunc(r.contact_info, 512) &&
+        (prevRow.related_info ?? '') === (r.related_info ?? '');
       if (unchanged) continue;
     }
 
@@ -345,10 +399,10 @@ async function upsertShortages(
   };
 }
 
-export async function runSyncJob(kind: string): Promise<void> {
+export async function runSyncJob(kind: string, queuedRunId?: number): Promise<void> {
   resetSqlStatementCount();
   await runMigrations();
-  const runId = await startSyncRun(kind);
+  const runId = await startSyncRun(kind, queuedRunId);
   console.log(`[shortfall] sync run ${runId} started (kind=${kind})`);
   const progress: SyncProgress = {
     fdaDone: 0,
@@ -374,7 +428,7 @@ export async function runSyncJob(kind: string): Promise<void> {
 
     const { newKeys, resolvedKeys, upsertedCount, skippedUnchanged } = await upsertShortages(records);
     const formulary = await loadFormulary();
-    const index = await buildIngredientIndex(records, rxnav);
+    const { index, failedRxcuis } = await buildIngredientIndex(records, rxnav);
     const matches = matchShortages(records, formulary, index);
     progress.matched = matches.length;
     if (!skippedUnchanged) {
@@ -436,7 +490,17 @@ export async function runSyncJob(kind: string): Promise<void> {
     const ownerTaskResult = settings.autoCreateResponses
       ? await syncOwnerTasksForOpenResponses()
       : { created: [], skippedExisting: 0 };
-    const reversalResult = await openReversalTasks(resolvedKeys);
+    const reversalResult = settings.autoCreateResponses
+      ? await openReversalTasks(resolvedKeys)
+      : { opened: 0 };
+    const reversalRetryResult = settings.autoCreateResponses
+      ? await openReversalTasksForResolvedResponses()
+      : { opened: 0 };
+    const combinedReversalResult: { opened: number; errors?: string[] } = {
+      opened: reversalResult.opened + reversalRetryResult.opened,
+      errors: [...(reversalResult.errors ?? []), ...(reversalRetryResult.errors ?? [])],
+    };
+    if (!combinedReversalResult.errors?.length) delete combinedReversalResult.errors;
 
     // Single aggregate query for EVIDENCE logging (replaces 6 separate COUNT queries).
     const countRow = (
@@ -470,7 +534,8 @@ export async function runSyncJob(kind: string): Promise<void> {
       responses: responseResult,
       ownerTasks: ownerTaskResult,
       supersededResponses,
-      reversals: reversalResult,
+      reversals: combinedReversalResult,
+      rxnavIncompleteCount: failedRxcuis,
       sqlStatements,
     });
     await updateSyncRun(runId, {
@@ -482,6 +547,7 @@ export async function runSyncJob(kind: string): Promise<void> {
         skippedUnchanged,
         matched: matches.length,
         impact: impactResult,
+        rxnavIncompleteCount: failedRxcuis,
         sqlStatements: getSqlStatementCount(),
       }),
     });
@@ -500,7 +566,8 @@ export async function runSyncJob(kind: string): Promise<void> {
           matches: matches.length,
           impact: impactResult,
           responses: responseResult,
-          reversals: reversalResult,
+          reversals: combinedReversalResult,
+          rxnavIncompleteCount: failedRxcuis,
           sqlStatements: getSqlStatementCount(),
           counts: {
             shortage: Number(countRow?.shortage ?? 0),

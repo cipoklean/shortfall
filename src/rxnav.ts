@@ -11,6 +11,10 @@ export interface RxNavClientOptions {
   cacheSet?: (key: string, value: unknown) => Promise<void>;
   /** Per-request timeout in ms (0 disables AbortSignal). Defaults to 10000. */
   timeoutMs?: number;
+  /** Base retry delay in ms; doubles on each retry. Defaults to 250. */
+  retryDelayMs?: number;
+  /** Number of retries after the initial request for 429/5xx/network failures. Defaults to 2. */
+  maxRetries?: number;
 }
 
 /**
@@ -60,6 +64,29 @@ export class RxNavClient {
       : this.f(url);
   }
 
+  private async fetchWithRetries(url: string): Promise<Response> {
+    const maxRetries = this.opts.maxRetries ?? 2;
+    const baseDelay = this.opts.retryDelayMs ?? 250;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await this.fetchUrl(url);
+        if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, baseDelay * 2 ** attempt));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, baseDelay * 2 ** attempt));
+          continue;
+        }
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
   private async cached<T>(key: string, load: () => Promise<T>): Promise<T> {
     const hit = (await this.opts.cacheGet?.(key)) as T | undefined;
     if (hit !== undefined) return hit;
@@ -75,8 +102,11 @@ export class RxNavClient {
     const ndc11 = normalizeNdc(ndc);
     if (!ndc11) return null;
     return this.cached(`rxnav:ndc:${ndc11}`, async () => {
-      const res = await this.fetchUrl(`${BASE}/ndcstatus.json?ndc=${encodeURIComponent(ndc)}`);
-      if (!res.ok) return null;
+      const res = await this.fetchWithRetries(`${BASE}/ndcstatus.json?ndc=${encodeURIComponent(ndc)}`);
+      if (!res.ok) {
+        if (res.status === 404) return null;
+        throw new Error(`RxNav ndcstatus failed: HTTP ${res.status}`);
+      }
       const body = (await res.json()) as {
         ndcStatus?: { rxcui?: string; conceptName?: string };
       };
@@ -89,10 +119,13 @@ export class RxNavClient {
   async nameToRxcui(name: string): Promise<string | null> {
     const key = `rxnav:name:${name.toLowerCase()}`;
     return this.cached(key, async () => {
-      const res = await this.fetchUrl(
+      const res = await this.fetchWithRetries(
         `${BASE}/rxcui.json?name=${encodeURIComponent(name)}&search=2`,
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 404) return null;
+        throw new Error(`RxNav rxcui lookup failed: HTTP ${res.status}`);
+      }
       const body = (await res.json()) as {
         idGroup?: { rxnormId?: string[] };
       };
@@ -103,8 +136,11 @@ export class RxNavClient {
   /** Ingredient concepts (TTY=IN) for an rxcui. */
   async ingredientsForRxcui(rxcui: string): Promise<IngredientRef[]> {
     const out = await this.cached(`rxnav:in:${rxcui}`, async () => {
-      const res = await this.fetchUrl(`${BASE}/rxcui/${rxcui}/related.json?tty=IN`);
-      if (!res.ok) return [];
+      const res = await this.fetchWithRetries(`${BASE}/rxcui/${rxcui}/related.json?tty=IN`);
+      if (!res.ok) {
+        if (res.status === 404) return [];
+        throw new Error(`RxNav related lookup failed: HTTP ${res.status}`);
+      }
       const body = (await res.json()) as {
         relatedGroup?: {
           conceptGroup?: {
