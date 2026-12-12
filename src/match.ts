@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   FdaShortageRecord,
   FormularyItem,
@@ -134,11 +135,13 @@ export function shortageKey(record: FdaShortageRecord): string {
   const ndc = normalizeNdc(record.package_ndc);
   if (ndc) return `ndc:${ndc}`;
   const base = [
-    record.generic_name ?? '',
-    record.presentation ?? '',
-    record.company_name ?? '',
+    normalizeDrugName(record.generic_name ?? ''),
+    normalizeDrugName(record.presentation ?? ''),
+    normalizeDrugName(record.company_name ?? ''),
+    normalizeDrugName(record.dosage_form ?? ''),
   ].join('|');
-  return `rec:${normalizeDrugName(base)}`;
+  const digest = createHash('sha256').update(base).digest('hex');
+  return `rec:${digest.slice(0, 40)}`;
 }
 
 /** All candidate names for a record: generic name plus openfda names. */
@@ -210,14 +213,15 @@ export function recordIngredients(
   // Guard against FDA openfda.rxcui product-family contamination (e.g. plain
   // bupivacaine carrying a sibling bupivacaine+epinephrine rxcui from the same SPL).
   const declared = recordDeclaredIngredients(record);
-  if (declared.length > 0 && all.length > declared.length) {
+  if (declared.length > 0 && all.length > 0) {
     const filtered = all.filter((ref) => {
       const norm = normalizeIngredientKey(ref.name);
       return declared.some(
         (d) => norm === d || matchesIngredientToken(norm, d) || matchesIngredientToken(d, norm),
       );
     });
-    if (filtered.length > 0) return filtered;
+    if (filtered.length === 0) return [];
+    return filtered;
   }
   return all;
 }

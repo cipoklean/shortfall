@@ -154,9 +154,30 @@ describe('shortageKey', () => {
     expect(shortageKey(cefazolin[0])).toBe('ndc:00338350841');
   });
 
-  it('falls back to a record key when package NDC is missing', () => {
+  it('falls back to a deterministic full-content record key when package NDC is missing', () => {
     const noNdc = { ...cefazolin[0], package_ndc: undefined };
-    expect(shortageKey(noNdc)).toMatch(/^rec:/);
+    expect(shortageKey(noNdc)).toMatch(/^rec:[a-f0-9]{40}$/);
+    expect(shortageKey(noNdc)).toHaveLength(44);
+    expect(shortageKey(noNdc)).toBe(shortageKey({ ...noNdc }));
+  });
+
+  it('keeps distinct no-NDC records with long shared prefixes collision-free', () => {
+    const shared = 'Bupivacaine Hydrochloride Injection Extended Stability Emergency Use Batch '.repeat(2);
+    const a: FdaShortageRecord = {
+      generic_name: `${shared}A`,
+      presentation: `${shared} presentation alpha with a very long shared prefix`,
+      company_name: 'Alpha Surgical Pharmaceuticals',
+      dosage_form: 'Injection',
+      status: 'Current',
+    };
+    const b: FdaShortageRecord = {
+      ...a,
+      presentation: `${shared} presentation beta with a very long shared prefix`,
+      company_name: 'Beta Surgical Pharmaceuticals',
+    };
+    expect((a.generic_name ?? '').slice(0, 70)).toBe((b.generic_name ?? '').slice(0, 70));
+    expect(shortageKey(a)).not.toBe(shortageKey(b));
+    expect(shortageKey(a)).toHaveLength(44);
   });
 });
 
@@ -218,6 +239,26 @@ describe('matchShortages', () => {
       }),
     ];
     expect(matchShortages(cefazolin, formulary, INDEX)).toHaveLength(0);
+  });
+
+  it('does not match a single-ingredient record when RxNorm resolves only to a conflicting ingredient', () => {
+    const contaminated: FdaShortageRecord = {
+      generic_name: 'Bupivacaine Hydrochloride Injection',
+      presentation: 'Bupivacaine 0.5% injection',
+      package_ndc: '00000-000-00',
+      dosage_form: 'Injection',
+      status: 'Current',
+      openfda: { rxcui: ['conflicting-epinephrine-product'] },
+    };
+    const idx = new Map<string, { rxcui: string; name: string }[]>([
+      ['conflicting-epinephrine-product', [{ rxcui: '3992', name: 'epinephrine' }]],
+    ]);
+    const matches = matchShortages(
+      [contaminated],
+      [item({ id: 'epi', ingredientNames: ['epinephrine'], ingredientRxcuis: ['3992'], dosageForms: ['injection'] })],
+      idx,
+    );
+    expect(matches).toHaveLength(0);
   });
 
   it('does not match a combination shortage to single-ingredient formulary items', () => {

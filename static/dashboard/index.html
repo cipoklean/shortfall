@@ -1298,7 +1298,11 @@
             <div class="field">
               <label class="field-label" for="input-fda-key">openFDA API Key (optional)</label>
               <input type="password" id="input-fda-key" class="input mono" autocomplete="off" placeholder="Leave blank to use default openFDA quota">
-              <div class="field-help">Raises openFDA API rate limits. Stored in Forge app settings; never exposed in browser logs.</div>
+              <label class="check-row" id="clear-fda-key-row" hidden style="margin-top:5px;">
+                <input type="checkbox" id="chk-clear-fda-key">
+                <span>Clear saved openFDA key</span>
+              </label>
+              <div class="field-help">Raises openFDA API rate limits. Stored only server-side in Forge app settings; the saved secret is never returned to this browser.</div>
             </div>
 
             <button type="submit" class="btn btn-primary" id="btn-save-settings">Save settings</button>

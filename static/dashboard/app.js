@@ -6223,6 +6223,10 @@ Please see https://iframe-resizer.com/upgrade for more details.
       timeZoneName: "short"
     });
   }
+  function isPlaceholderJiraKey(key) {
+    const k = String(key ?? "").trim();
+    return !k || k.startsWith("SAMPLE-") || k.startsWith("HIST-");
+  }
   function formatHours(val) {
     const num = Number(val);
     if (!Number.isFinite(num)) return "\u2014";
@@ -6298,6 +6302,10 @@ Please see https://iframe-resizer.com/upgrade for more details.
       ];
       if (ls.records != null) {
         pills.push(`<span class="meta-pill"><strong>${esc(ls.records)}</strong> FDA records</span>`);
+      }
+      const rxnavIncomplete = Number(ls.rxnavIncompleteCount ?? 0);
+      if (rxnavIncomplete > 0) {
+        pills.push(`<span class="meta-pill"><strong>${esc(rxnavIncomplete)}</strong> RxNav lookup${rxnavIncomplete === 1 ? "" : "s"} incomplete \u2014 will retry next sync</span>`);
       }
       $("header-sync-meta").innerHTML = pills.join("");
     } else {
@@ -6583,7 +6591,13 @@ Please see https://iframe-resizer.com/upgrade for more details.
       selectProj.innerHTML = currentProj ? `<option value="${esc(currentProj)}" selected>${esc(currentProj)} (saved)</option>` : '<option value="">No Jira projects available</option>';
     }
     $("chk-autocreate").checked = Boolean(settings.autoCreateResponses);
-    $("input-fda-key").value = settings.openfdaApiKey ?? "";
+    const fdaKeyInput = $("input-fda-key");
+    fdaKeyInput.value = "";
+    fdaKeyInput.placeholder = settings.hasOpenfdaApiKey ? "Saved on server (enter a new key to replace)" : "Leave blank to use default openFDA quota";
+    const clearRow = $("clear-fda-key-row");
+    if (clearRow) clearRow.hidden = !settings.hasOpenfdaApiKey;
+    const clearBox = $("chk-clear-fda-key");
+    if (clearBox) clearBox.checked = false;
     if (opts?.formularyCount != null) {
       $("setup-formulary-count").textContent = String(opts.formularyCount);
     }
@@ -6784,7 +6798,7 @@ Please see https://iframe-resizer.com/upgrade for more details.
     const hasHumanOwners = impact.some((i) => i.owner_name && i.owner_name.trim().toLowerCase() !== "shortfall");
     const responseHtml = resp ? `<div class="item-card">
         <div class="item-card-top">
-          <a class="chip-issue" href="${esc(jiraIssueUrl(resp.jira_issue_key))}">${esc(resp.jira_issue_key)}</a>
+          ${isPlaceholderJiraKey(resp.jira_issue_key) ? '<span class="chip-meta">Sample / historical response</span>' : `<a class="chip-issue" href="${esc(jiraIssueUrl(resp.jira_issue_key))}">${esc(resp.jira_issue_key)}</a>`}
           <span class="chip-meta">${esc(resp.state || "open")}</span>
         </div>
         <div class="item-card-meta">
@@ -6812,7 +6826,7 @@ Please see https://iframe-resizer.com/upgrade for more details.
               <div class="item-card-meta">
                 <span>Logged <span class="mono">${esc(formatDateTime(tc.created_at))}</span></span>
                 ${tc.reversed_at ? `<span>Reversed <span class="mono">${esc(formatDateTime(tc.reversed_at))}</span></span>` : ""}
-                ${tc.reversal_issue_key ? `<a class="chip-issue" href="${esc(jiraIssueUrl(tc.reversal_issue_key))}">Reversal: ${esc(tc.reversal_issue_key)}</a>` : ""}
+                ${tc.reversal_issue_key && !isPlaceholderJiraKey(tc.reversal_issue_key) ? `<a class="chip-issue" href="${esc(jiraIssueUrl(tc.reversal_issue_key))}">Reversal: ${esc(tc.reversal_issue_key)}</a>` : ""}
               </div>
             </li>`;
     }).join("")}</ul>` : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12.5px;">No temporary protocol or stock changes logged.</p>';
@@ -6821,12 +6835,19 @@ Please see https://iframe-resizer.com/upgrade for more details.
         <button type="submit" class="btn btn-sm btn-primary">+ Log change</button>
       </form>` : '<p style="margin:8px 0 0;font-size:11.5px;color:var(--sf-text-subtlest);">Open a Jira response first to log temporary changes for reversal tracking.</p>';
     const past = Array.isArray(detail?.pastResponses) ? detail.pastResponses : [];
-    const pastHtml = past.length ? `<ul class="item-list">${past.map(
-      (p) => `
+    const pastHtml = past.length ? `<ul class="item-list">${past.map((p) => {
+      const key = p.jira_issue_key ?? p.jiraIssueKey ?? "";
+      const placeholder = p.isPlaceholderJiraKey || isPlaceholderJiraKey(key);
+      const keyHtml = placeholder ? '<span class="chip-meta">Sample / historical record</span>' : `<a class="chip-issue" href="${esc(jiraIssueUrl(key))}">${esc(key)}</a>`;
+      const approvedBy = p.decision_approved_by ?? p.decisionApprovedBy ?? "";
+      const approvedAt = p.decision_approved_at ?? p.decisionApprovedAt ?? "";
+      const srcUrl2 = p.decision_source_url ?? p.decisionSourceUrl ?? "";
+      const srcTitle = p.decision_source_title ?? p.decisionSourceTitle ?? "Source page";
+      return `
           <li class="item-card">
             <div class="item-card-top">
               <div style="display:flex;align-items:center;gap:6px;">
-                <a class="chip-issue" href="${esc(jiraIssueUrl(p.jira_issue_key))}">${esc(p.jira_issue_key)}</a>
+                ${keyHtml}
                 ${p.ingredient ? `<span class="mono" style="font-size:11px;color:var(--sf-text-subtle);">${esc(p.ingredient)}</span>` : ""}
               </div>
               <span class="chip-meta">${esc(p.state || "closed")}</span>
@@ -6834,10 +6855,13 @@ Please see https://iframe-resizer.com/upgrade for more details.
             <div class="item-card-meta">
               <span>Opened <span class="mono">${esc(formatDateTime(p.opened_at))}</span></span>
               ${p.resolved_at ? `<span>Resolved <span class="mono">${esc(formatDateTime(p.resolved_at))}</span></span>` : ""}
+              ${approvedBy ? `<span>Approved by <strong>${esc(approvedBy)}</strong></span>` : ""}
+              ${approvedAt ? `<span class="mono">${esc(formatDateTime(approvedAt))}</span>` : ""}
+              ${srcUrl2 ? `<a href="${esc(srcUrl2)}">${esc(srcTitle)} &rarr;</a>` : ""}
             </div>
             <p style="margin:6px 0 0;font-size:12.5px;color:var(--sf-text);">${esc(p.decision_summary || "No decision summary recorded.")}</p>
-          </li>`
-    ).join("")}</ul>` : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12.5px;">No prior responses recorded for this ingredient.</p>';
+          </li>`;
+    }).join("")}</ul>` : '<p style="margin:0;color:var(--sf-text-subtlest);font-size:12.5px;">No prior resolved responses recorded for this exact ingredient.</p>';
     $("drawer-body").innerHTML = `
     <section class="drawer-section">
       <h3 class="drawer-section-title">
@@ -7191,9 +7215,11 @@ Please see https://iframe-resizer.com/upgrade for more details.
       const patch = {
         responseProjectKey: $("select-project").value || "",
         autoCreateResponses: $("chk-autocreate").checked,
-        openfdaApiKey: $("input-fda-key").value.trim(),
         setupComplete: true
       };
+      const enteredFdaKey = $("input-fda-key").value.trim();
+      if (enteredFdaKey) patch.openfdaApiKey = enteredFdaKey;
+      if ($("chk-clear-fda-key")?.checked) patch.clearOpenfdaApiKey = true;
       if (spaceBoxes.length) {
         patch.clinicalSpaceKeys = spaceBoxes.filter((c) => c.checked).map((c) => c.value);
       }

@@ -9,7 +9,8 @@ import {
   FDA_HUMAN_SHORTAGES_URL,
 } from './respond';
 import { OPENFDA_DISCLAIMER } from './types';
-import { fdaSourceUrl } from './match';
+import { fdaSourceUrl, ingredientSignature } from './match';
+import { filterVisibleImpactItems, filterVisibleTemporaryChanges } from './permissions';
 
 export { OPENFDA_DISCLAIMER };
 
@@ -137,9 +138,10 @@ export async function actionGetShortageImpact(req: unknown) {
     ),
     getStoredSiteUrl(),
   ]);
+  const visibleRows = await filterVisibleImpactItems(rows);
   return {
     reducedMode: await reducedMode(),
-    impact: rows.map((r) => ({
+    impact: visibleRows.map((r) => ({
       kind: r.kind,
       ref: r.ref_id,
       title: r.title,
@@ -166,8 +168,13 @@ export async function actionGetPastResponses(req: unknown) {
       opened_at: string;
       resolved_at: string;
       decision_summary: string | null;
+      decision_approved_by: string | null;
+      decision_approved_at: string | null;
+      decision_source_title: string | null;
+      decision_source_url: string | null;
     }>(
-      `SELECT shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary
+      `SELECT shortage_key, ingredient, jira_issue_key, state, opened_at, resolved_at, decision_summary,
+              decision_approved_by, decision_approved_at, decision_source_title, decision_source_url
        FROM response
        WHERE LOWER(ingredient) LIKE ?
        ORDER BY opened_at DESC
@@ -175,8 +182,8 @@ export async function actionGetPastResponses(req: unknown) {
       [`%${String(ingredient).toLowerCase()}%`],
     ),
     getStoredSiteUrl(),
-    query<{ title: string; url: string; owner_name: string | null }>(
-      `SELECT DISTINCT title, url, owner_name
+    query<{ kind: string; ref_id: string; title: string; url: string; owner_name: string | null }>(
+      `SELECT DISTINCT kind, ref_id, title, url, owner_name
        FROM impact_item
        WHERE kind = 'page'
          AND (LOWER(title) LIKE '%response log%' OR LOWER(title) LIKE '%p&t minutes%')
@@ -184,16 +191,21 @@ export async function actionGetPastResponses(req: unknown) {
     ),
   ]);
 
-  const sampleLogPage = logPages[0]
+  const visibleLogPages = await filterVisibleImpactItems(logPages);
+  const targetSig = ingredientSignature(String(ingredient));
+  const resolvedExactRows = rows.filter(
+    (r) => r.state === 'resolved' && ingredientSignature(r.ingredient ?? '') === targetSig,
+  );
+  const sampleLogPage = visibleLogPages[0]
     ? {
-        title: logPages[0].title,
-        url: toFullUrl(logPages[0].url, siteUrl),
-        owner: isHumanOwnerName(logPages[0].owner_name) ? logPages[0].owner_name : undefined,
+        title: visibleLogPages[0].title,
+        url: toFullUrl(visibleLogPages[0].url, siteUrl),
+        owner: isHumanOwnerName(visibleLogPages[0].owner_name) ? visibleLogPages[0].owner_name : undefined,
       }
     : undefined;
 
   return {
-    responses: rows.map((r) => {
+    responses: resolvedExactRows.map((r) => {
       const placeholder = isPlaceholderJiraKey(r.jira_issue_key);
       return {
         shortageId: r.shortage_key,
@@ -213,6 +225,10 @@ export async function actionGetPastResponses(req: unknown) {
         openedAt: r.opened_at,
         resolvedAt: r.resolved_at,
         decisionSummary: r.decision_summary ?? undefined,
+        decisionApprovedBy: r.decision_approved_by ?? undefined,
+        decisionApprovedAt: r.decision_approved_at ?? undefined,
+        decisionSourceTitle: r.decision_source_title ?? undefined,
+        decisionSourceUrl: r.decision_source_url ?? undefined,
       };
     }),
   };
@@ -259,8 +275,8 @@ export async function actionGetResponseStatus(req: unknown) {
        ORDER BY id ASC`,
       [r.id],
     ),
-    query<{ title: string; url: string; owner_name: string | null; hop: number }>(
-      `SELECT DISTINCT title, url, owner_name, COALESCE(hop, 1) AS hop
+    query<{ kind: string; ref_id: string; title: string; url: string; owner_name: string | null; hop: number }>(
+      `SELECT DISTINCT kind, ref_id, title, url, owner_name, COALESCE(hop, 1) AS hop
        FROM impact_item
        WHERE shortage_key = ? AND kind = 'page'
        ORDER BY hop, title
@@ -268,12 +284,13 @@ export async function actionGetResponseStatus(req: unknown) {
       [String(shortageId)],
     ),
   ]);
+  const visiblePageRows = await filterVisibleImpactItems(pageRows);
   const placeholder = isPlaceholderJiraKey(r.jira_issue_key);
-  const primaryPage = pageRows[0]
+  const primaryPage = visiblePageRows[0]
     ? {
-        title: pageRows[0].title,
-        url: toFullUrl(pageRows[0].url, siteUrl),
-        owner: isHumanOwnerName(pageRows[0].owner_name) ? pageRows[0].owner_name : undefined,
+        title: visiblePageRows[0].title,
+        url: toFullUrl(visiblePageRows[0].url, siteUrl),
+        owner: isHumanOwnerName(visiblePageRows[0].owner_name) ? visiblePageRows[0].owner_name : undefined,
       }
     : undefined;
 
@@ -391,7 +408,7 @@ export async function actionGetReversalChecklist(req: unknown) {
     params.push(filterState);
   }
 
-  const [rows, siteUrl] = await Promise.all([
+  const [rawRows, siteUrl] = await Promise.all([
     query<{
       change_id: number;
       description: string;
@@ -403,11 +420,19 @@ export async function actionGetReversalChecklist(req: unknown) {
       package_ndc: string | null;
       ingredient: string | null;
       fda_status: string | null;
+      target_page_id: string | null;
+      target_page_title: string | null;
+      target_page_url: string | null;
+      target_owner_name: string | null;
     }>(
       `SELECT tc.id AS change_id,
               tc.description,
               tc.state AS change_state,
               tc.reversal_issue_key,
+              tc.target_page_id,
+              tc.target_page_title,
+              tc.target_page_url,
+              tc.target_owner_name,
               r.jira_issue_key,
               r.shortage_key,
               s.generic_name,
@@ -424,6 +449,7 @@ export async function actionGetReversalChecklist(req: unknown) {
     ),
     getStoredSiteUrl(),
   ]);
+  const rows = await filterVisibleTemporaryChanges(rawRows);
 
   // Fetch affected Confluence pages (with resolved owners) for every shortage in the checklist.
   const shortageKeys = [...new Set(rows.map((r) => r.shortage_key).filter(Boolean))];
@@ -434,6 +460,8 @@ export async function actionGetReversalChecklist(req: unknown) {
   if (shortageKeys.length > 0) {
     const ph = shortageKeys.map(() => '?').join(',');
     const pageRows = await query<{
+      kind: string;
+      ref_id: string;
       shortage_key: string;
       title: string;
       url: string;
@@ -441,13 +469,14 @@ export async function actionGetReversalChecklist(req: unknown) {
       team_name: string | null;
       hop: number;
     }>(
-      `SELECT DISTINCT shortage_key, title, url, owner_name, team_name, COALESCE(hop, 1) AS hop
+      `SELECT DISTINCT kind, ref_id, shortage_key, title, url, owner_name, team_name, COALESCE(hop, 1) AS hop
        FROM impact_item
        WHERE kind = 'page' AND shortage_key IN (${ph})
        ORDER BY hop, title`,
       shortageKeys,
     );
-    for (const p of pageRows) {
+    const visiblePageRows = await filterVisibleImpactItems(pageRows);
+    for (const p of visiblePageRows) {
       const list = pagesByShortage.get(p.shortage_key) ?? [];
       list.push({
         title: p.title,
@@ -462,18 +491,19 @@ export async function actionGetReversalChecklist(req: unknown) {
   // Fallback Confluence log page if a sample shortage has no direct page hit yet.
   let fallbackSamplePage: { title: string; url: string; owner: string | null } | null = null;
   if (rows.some((r) => isPlaceholderJiraKey(r.jira_issue_key) && !(pagesByShortage.get(r.shortage_key)?.length))) {
-    const logRows = await query<{ title: string; url: string; owner_name: string | null }>(
-      `SELECT DISTINCT title, url, owner_name
+    const logRows = await query<{ kind: string; ref_id: string; title: string; url: string; owner_name: string | null }>(
+      `SELECT DISTINCT kind, ref_id, title, url, owner_name
        FROM impact_item
        WHERE kind = 'page'
          AND (LOWER(title) LIKE '%diuretic%' OR LOWER(title) LIKE '%response log%')
        LIMIT 1`,
     );
-    if (logRows[0]) {
+    const visibleLogRows = await filterVisibleImpactItems(logRows);
+    if (visibleLogRows[0]) {
       fallbackSamplePage = {
-        title: logRows[0].title,
-        url: toFullUrl(logRows[0].url, siteUrl) ?? logRows[0].url,
-        owner: isHumanOwnerName(logRows[0].owner_name) ? logRows[0].owner_name : null,
+        title: visibleLogRows[0].title,
+        url: toFullUrl(visibleLogRows[0].url, siteUrl) ?? visibleLogRows[0].url,
+        owner: isHumanOwnerName(visibleLogRows[0].owner_name) ? visibleLogRows[0].owner_name : null,
       };
     }
   }
@@ -504,7 +534,18 @@ export async function actionGetReversalChecklist(req: unknown) {
     }
 
     const pages = pagesByShortage.get(row.shortage_key) ?? [];
-    const primaryPage = pages[0] ?? fallbackSamplePage ?? undefined;
+    const targetPage = row.target_page_id
+      ? {
+          title: row.target_page_title ?? `Confluence page ${row.target_page_id}`,
+          url:
+            toFullUrl(
+              row.target_page_url ?? `/wiki/pages/viewpage.action?pageId=${row.target_page_id}`,
+              siteUrl,
+            ) ?? row.target_page_url ?? '',
+          owner: isHumanOwnerName(row.target_owner_name) ? row.target_owner_name : null,
+        }
+      : undefined;
+    const primaryPage = targetPage ?? pages[0] ?? fallbackSamplePage ?? undefined;
     const ownerName = primaryPage?.owner ?? 'Unassigned — pharmacy triage';
     const hasRealResponse = !isPlaceholderJiraKey(row.jira_issue_key);
     const hasRealReversal = !isPlaceholderJiraKey(row.reversal_issue_key);

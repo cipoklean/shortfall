@@ -57,6 +57,9 @@ interface SampleRefs {
   responseIds?: number[];
   tempChangeIds?: number[];
   projectKey?: string;
+  createdSpace?: boolean;
+  createdHomepageId?: string;
+  createdPageIds?: string[];
 }
 
 // Order matters: dependent pages and P&T minutes are created so that links
@@ -66,43 +69,43 @@ interface SampleRefs {
 const SAMPLE_PAGES: { title: string; body: string }[] = [
   {
     title: 'Orthopedic arthroplasty admission order set',
-    body: `<p>Fictional sample order set for elective total hip and knee arthroplasty admissions at Sample Hospital.</p><p>Preoperative antimicrobial prophylaxis follows the institutional surgical antibiotic prophylaxis protocol prior to skin incision.</p><p>Postoperative mobilization, DVT prophylaxis, and multimodal analgesia follow standard orthopedic care pathways.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample order set for elective total hip and knee arthroplasty admissions at Sample Hospital.</p><p>Preoperative antimicrobial prophylaxis follows the institutional surgical antibiotic prophylaxis protocol prior to skin incision.</p><p>Postoperative mobilization, DVT prophylaxis, and multimodal analgesia follow standard orthopedic care pathways.</p>`,
   },
   {
     title: 'ED airway escalation checklist',
-    body: `<p>Fictional sample emergency department airway escalation checklist at Sample Hospital.</p><p>Before induction, confirm backup video laryngoscopy, supraglottic airway kit, and medication readiness per the <ac:link><ri:page ri:content-title="Rapid sequence intubation order set" /></ac:link>.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample emergency department airway escalation checklist at Sample Hospital.</p><p>Before induction, confirm backup video laryngoscopy, supraglottic airway kit, and medication readiness per the <ac:link><ri:page ri:content-title="Rapid sequence intubation order set" /></ac:link>.</p>`,
   },
   {
     title: 'P&T minutes — 2025-09 cefazolin',
-    body: `<p>Fictional Pharmacy &amp; Therapeutics committee minutes (September 2025) at Sample Hospital. No patient data.</p><p><strong>Decision — Cefazolin injection shortage (2025-09):</strong> Approved temporary conservation of premixed cefazolin 2 g bags exclusively for OR surgical prophylaxis; floor stock converted to pharmacy-compounded syringes for non-OR indications.</p><p><strong>Reversal (2025-11):</strong> Supply restored on the FDA drug shortages list; premix restriction lifted and floor stock returned to baseline.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional Pharmacy &amp; Therapeutics committee minutes (September 2025) at Sample Hospital. No patient data.</p><p><strong>Decision — Cefazolin injection shortage (2025-09):</strong> Approved temporary conservation of premixed cefazolin 2 g bags exclusively for OR surgical prophylaxis; floor stock converted to pharmacy-compounded syringes for non-OR indications.</p><p><strong>Reversal (2025-11):</strong> Supply restored on the FDA drug shortages list; premix restriction lifted and floor stock returned to baseline.</p>`,
   },
   {
     title: 'ICU diuretic protocol — loop diuretic infusions',
-    body: `<p>Fictional sample ICU diuretic guideline at Sample Hospital. No patient data.</p><p>Continuous and intermittent loop diuretic therapy includes furosemide and bumetanide injection (IV bumetanide 1 mg to 2 mg bolus or continuous infusion per ICU titration order set).</p><p>During supply constraints, temporary IV bumetanide vial conservation alerts are posted on this protocol and reversed once FDA marks supply resolved.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample ICU diuretic guideline at Sample Hospital. No patient data.</p><p>Continuous and intermittent loop diuretic therapy includes furosemide and bumetanide injection (IV bumetanide 1 mg to 2 mg bolus or continuous infusion per ICU titration order set).</p><p>During supply constraints, temporary IV bumetanide vial conservation alerts are posted on this protocol and reversed once FDA marks supply resolved.</p>`,
   },
   {
     title: 'Cefazolin surgical prophylaxis protocol',
-    body: `<p>Fictional sample protocol. For surgical antibiotic prophylaxis, cefazolin is the first-line agent for most procedures at Sample Hospital.</p><p>Adult dosing: cefazolin 2 g IV within 60 minutes of incision; redose every 4 hours intraoperatively.</p><p>Documented alternative per P&amp;T: clindamycin 900 mg IV or vancomycin per weight-based protocol for patients with severe beta-lactam allergy.</p><p>Dependent order sets referencing this protocol: <ac:link><ri:page ri:content-title="Orthopedic arthroplasty admission order set" /></ac:link>.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample protocol. For surgical antibiotic prophylaxis, cefazolin is the first-line agent for most procedures at Sample Hospital.</p><p>Adult dosing: cefazolin 2 g IV within 60 minutes of incision; redose every 4 hours intraoperatively.</p><p>Documented alternative per P&amp;T: clindamycin 900 mg IV or vancomycin per weight-based protocol for patients with severe beta-lactam allergy.</p><p>Dependent order sets referencing this protocol: <ac:link><ri:page ri:content-title="Orthopedic arthroplasty admission order set" /></ac:link>.</p>`,
   },
   {
     title: 'Perioperative nerve block guideline',
-    body: `<p>Fictional sample guideline. Regional anesthesia for orthopedic surgery uses ropivacaine HCl injection 0.5% for peripheral nerve blockade, or bupivacaine HCl with epinephrine where a longer duration is required.</p><p>Maximum dose limits and aspiration precautions are listed in the anesthesia workstation checklist.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample guideline. Regional anesthesia for orthopedic surgery uses ropivacaine HCl injection 0.5% for peripheral nerve blockade, or bupivacaine HCl with epinephrine where a longer duration is required.</p><p>Maximum dose limits and aspiration precautions are listed in the anesthesia workstation checklist.</p>`,
   },
   {
     title: 'Rapid sequence intubation order set',
-    body: `<p>Fictional sample order set. RSI paralytic: rocuronium bromide 1.2 mg/kg IV is the default neuromuscular blocker. Succinylcholine is restricted to specific indications per the airway committee.</p><p>Linked bedside checklist: <ac:link><ri:page ri:content-title="ED airway escalation checklist" /></ac:link>.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample order set. RSI paralytic: rocuronium bromide 1.2 mg/kg IV is the default neuromuscular blocker. Succinylcholine is restricted to specific indications per the airway committee.</p><p>Linked bedside checklist: <ac:link><ri:page ri:content-title="ED airway escalation checklist" /></ac:link>.</p>`,
   },
   {
     title: 'Local anesthetic maximum dosing quick reference',
-    body: `<p>Fictional sample reference. Lidocaine HCl injection without epinephrine: max 4.5 mg/kg. With epinephrine: max 7 mg/kg. Bupivacaine: max 2.5 mg/kg.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample reference. Lidocaine HCl injection without epinephrine: max 4.5 mg/kg. With epinephrine: max 7 mg/kg. Bupivacaine: max 2.5 mg/kg.</p>`,
   },
   {
     title: 'Anticoagulation standard — heparin infusions',
-    body: `<p>Fictional sample standard. Therapeutic unfractionated heparin sodium infusions are prepared per pharmacy standard concentrations and titrated by the aPTT protocol.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional sample standard. Therapeutic unfractionated heparin sodium infusions are prepared per pharmacy standard concentrations and titrated by the aPTT protocol.</p>`,
   },
   {
     title: 'Drug shortage response log',
-    body: `<p>Fictional running log of past shortage responses at Sample Hospital.</p><p><strong>2025-09 — cefazolin injection shortage:</strong> consented to conserve premixed bags to OR cases only; floor stock converted to pharmacy-compounded syringes. Restriction documented on <ac:link><ri:page ri:content-title="P&amp;T minutes — 2025-09 cefazolin" /></ac:link>. Reversed 2025-11 when supply returned.</p><p><strong>2025-04 — lidocaine injection shortage:</strong> restricted to code carts and procedures; topical jelly substituted for bedside use.</p>`,
+    body: `<!-- shortfall-sample-page --><p>Fictional running log of past shortage responses at Sample Hospital.</p><p><strong>2025-09 — cefazolin injection shortage:</strong> consented to conserve premixed bags to OR cases only; floor stock converted to pharmacy-compounded syringes. Restriction documented on <ac:link><ri:page ri:content-title="P&amp;T minutes — 2025-09 cefazolin" /></ac:link>. Reversed 2025-11 when supply returned.</p><p><strong>2025-04 — lidocaine injection shortage:</strong> restricted to code carts and procedures; topical jelly substituted for bedside use.</p>`,
   },
 ];
 
@@ -124,6 +127,9 @@ async function getRefs(): Promise<SampleRefs> {
     responseIds: stored?.responseIds ?? [],
     tempChangeIds: stored?.tempChangeIds ?? [],
     projectKey: stored?.projectKey,
+    createdSpace: stored?.createdSpace,
+    createdHomepageId: stored?.createdHomepageId,
+    createdPageIds: stored?.createdPageIds,
   };
 }
 
@@ -147,26 +153,21 @@ async function confluenceRequest(
   return api.asApp().requestConfluence(path, opts);
 }
 
-async function ensureSpace(): Promise<{ key: string; id: string; homepageId?: string }> {
-  const list = await confluenceRequest(route`/wiki/api/v2/spaces?keys=${SPACE_KEY}`);
-  const listBody = await list.text();
-  console.log(`v2 spaces lookup: HTTP ${list.status} ${listBody.slice(0, 400)}`);
-  if (list.ok) {
-    const data = JSON.parse(listBody) as {
-      results?: { id: string; key: string; homepageId?: string }[];
-    };
-    const hit = data.results?.find((s) => s.key === SPACE_KEY) ?? data.results?.[0];
-    if (hit) return { key: SPACE_KEY, id: String(hit.id), homepageId: hit.homepageId ? String(hit.homepageId) : undefined };
-  }
+function spaceDescriptionIsOwned(description?: string): boolean {
+  const d = (description ?? '').toLowerCase();
+  return d.includes('[shortfall-sample-space]') || d.includes('created by shortfall');
+}
+
+async function createSampleSpace(key: string): Promise<{ key: string; id: string; homepageId?: string; owned: true }> {
   const res = await confluenceRequest(route`/wiki/rest/api/space`, {
     method: 'POST',
     preferUser: true,
     body: JSON.stringify({
-      key: SPACE_KEY,
-      name: 'Sample Hospital',
+      key,
+      name: key === SPACE_KEY ? 'Sample Hospital' : 'Sample Hospital Demo',
       description: {
         plain: {
-          value: 'Fictional sample content created by Shortfall for demonstration. No patient data.',
+          value: '[shortfall-sample-space] Fictional sample content created by Shortfall for demonstration. No patient data.',
           representation: 'plain',
         },
       },
@@ -175,49 +176,156 @@ async function ensureSpace(): Promise<{ key: string; id: string; homepageId?: st
   if (!res.ok) throw new Error(`space create failed: HTTP ${res.status} ${await res.text()}`);
   const created = (await res.json()) as { id: number; homepage?: { id?: string } };
   return {
-    key: SPACE_KEY,
+    key,
     id: String(created.id),
     homepageId: created.homepage?.id ? String(created.homepage.id) : undefined,
+    owned: true,
   };
+}
+
+async function lookupSpace(key: string): Promise<
+  | { key: string; id: string; homepageId?: string; description?: string }
+  | null
+> {
+  const list = await confluenceRequest(route`/wiki/api/v2/spaces?keys=${key}&description-format=plain`);
+  if (!list.ok) return null;
+  const data = (await list.json()) as {
+    results?: {
+      id: string;
+      key: string;
+      homepageId?: string;
+      description?: { plain?: { value?: string }; view?: { value?: string }; value?: string } | string;
+    }[];
+  };
+  const hit = data.results?.find((sp) => sp.key === key) ?? data.results?.[0];
+  if (!hit) return null;
+  const rawDescription = hit.description;
+  const description =
+    typeof rawDescription === 'string'
+      ? rawDescription
+      : rawDescription?.plain?.value ?? rawDescription?.view?.value ?? rawDescription?.value ?? '';
+  return {
+    key,
+    id: String(hit.id),
+    homepageId: hit.homepageId ? String(hit.homepageId) : undefined,
+    description,
+  };
+}
+
+async function ensureSpace(
+  refs: SampleRefs,
+): Promise<{ key: string; id: string; homepageId?: string; owned: boolean }> {
+  const existing = await lookupSpace(SPACE_KEY);
+  const existingOwned = Boolean(
+    existing &&
+      (refs.spaceKey === SPACE_KEY ||
+        (refs.createdSpace && !refs.spaceKey && refs.createdHomepageId === existing.homepageId) ||
+        spaceDescriptionIsOwned(existing.description)),
+  );
+  if (existing && existingOwned) {
+    refs.spaceKey = SPACE_KEY;
+    if (refs.createdSpace) refs.createdHomepageId = refs.createdHomepageId ?? existing.homepageId;
+    return { ...existing, owned: true };
+  }
+
+  if (!existing) {
+    const created = await createSampleSpace(SPACE_KEY);
+    refs.spaceKey = created.key;
+    refs.createdSpace = true;
+    refs.createdHomepageId = created.homepageId;
+    return created;
+  }
+
+  // SHOSP already exists but is real hospital content, not a Shortfall sample
+  // space. Never write into it; use a clearly separate demo key instead.
+  for (const altKey of ['SHOSPDEMO', 'SHOSP2']) {
+    const alt = await lookupSpace(altKey);
+    if (!alt) {
+      const created = await createSampleSpace(altKey);
+      refs.spaceKey = created.key;
+      refs.createdSpace = true;
+      refs.createdHomepageId = created.homepageId;
+      return created;
+    }
+    const altOwned =
+      refs.spaceKey === altKey ||
+      (refs.createdSpace && !refs.spaceKey && refs.createdHomepageId === alt.homepageId) ||
+      spaceDescriptionIsOwned(alt.description);
+    if (altOwned) {
+      refs.spaceKey = altKey;
+      if (refs.createdSpace) refs.createdHomepageId = refs.createdHomepageId ?? alt.homepageId;
+      return { ...alt, owned: true };
+    }
+  }
+  throw new Error('SHOSP exists and is not a Shortfall sample space; no demo space key is available');
 }
 
 async function listExistingPagesInSpace(
   spaceId: string,
-): Promise<Map<string, { id: string; version: number; title: string }>> {
-  const byTitle = new Map<string, { id: string; version: number; title: string }>();
+  spaceKey: string,
+): Promise<Map<string, { id: string; version: number; title: string; body: string }>> {
+  const byTitle = new Map<string, { id: string; version: number; title: string; body: string }>();
 
-  // 1. Primary lookup via Confluence v2 Pages API.
-  const res = await confluenceRequest(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=100`);
-  if (res.ok) {
+  // Confluence v2 cursor pagination, with storage bodies so ownership markers
+  // can be inspected before overwriting anything.
+  let cursor: string | undefined;
+  for (let batchCount = 0; batchCount < 20; batchCount++) {
+    const res = cursor
+      ? await confluenceRequest(
+          route`/wiki/api/v2/spaces/${spaceId}/pages?limit=100&body-format=storage&cursor=${cursor}`,
+        )
+      : await confluenceRequest(
+          route`/wiki/api/v2/spaces/${spaceId}/pages?limit=100&body-format=storage`,
+        );
+    if (!res.ok) break;
     const data = (await res.json()) as {
-      results?: { id: string; title: string; status?: string; version?: { number?: number } }[];
+      results?: {
+        id: string;
+        title: string;
+        status?: string;
+        version?: { number?: number };
+        body?: { storage?: { value?: string } };
+      }[];
+      _links?: { next?: string };
     };
-    for (const p of data.results ?? []) {
-      if (!p.status || p.status === 'current') {
-        byTitle.set(p.title.trim().toLowerCase(), {
-          id: String(p.id),
-          version: Number(p.version?.number ?? 1),
-          title: p.title,
+    for (const pg of data.results ?? []) {
+      if (!pg.status || pg.status === 'current') {
+        byTitle.set(pg.title.trim().toLowerCase(), {
+          id: String(pg.id),
+          version: Number(pg.version?.number ?? 1),
+          title: pg.title,
+          body: pg.body?.storage?.value ?? '',
         });
       }
     }
+    const next = data._links?.next ?? '';
+    if (!next) break;
+    const queryPart = next.includes('?') ? next.slice(next.indexOf('?') + 1) : next;
+    cursor = new URLSearchParams(queryPart).get('cursor') ?? undefined;
+    if (!cursor) break;
   }
 
-  // 2. Fallback via CQL search so existing pages are never missed if v2 scope lags.
+  // Fallback via CQL search so existing pages are never missed if v2 scope lags.
   if (byTitle.size === 0) {
-    const cql = `space = "${SPACE_KEY}" AND type = page`;
+    const cql = `space = "${spaceKey}" AND type = page`;
     const cqlRes = await confluenceRequest(
-      route`/wiki/rest/api/content/search?cql=${cql}&limit=100&expand=version`,
+      route`/wiki/rest/api/content/search?cql=${cql}&limit=100&expand=version,body.storage`,
     );
     if (cqlRes.ok) {
       const data = (await cqlRes.json()) as {
-        results?: { id: string; title: string; version?: { number?: number } }[];
+        results?: {
+          id: string;
+          title: string;
+          version?: { number?: number };
+          body?: { storage?: { value?: string } };
+        }[];
       };
-      for (const p of data.results ?? []) {
-        byTitle.set(p.title.trim().toLowerCase(), {
-          id: String(p.id),
-          version: Number(p.version?.number ?? 1),
-          title: p.title,
+      for (const pg of data.results ?? []) {
+        byTitle.set(pg.title.trim().toLowerCase(), {
+          id: String(pg.id),
+          version: Number(pg.version?.number ?? 1),
+          title: pg.title,
+          body: pg.body?.storage?.value ?? '',
         });
       }
     }
@@ -404,22 +512,22 @@ export async function loadSampleHospital(): Promise<{
   const refs = await getRefs();
   const warnings: string[] = [];
 
-  const space = await ensureSpace();
+  const space = await ensureSpace(refs);
   refs.spaceKey = space.key;
 
   const settings = await getSettings();
-  if (!settings.clinicalSpaceKeys.includes(SPACE_KEY)) {
-    await saveSettings({ clinicalSpaceKeys: [...settings.clinicalSpaceKeys, SPACE_KEY] });
+  if (!settings.clinicalSpaceKeys.includes(space.key)) {
+    await saveSettings({ clinicalSpaceKeys: [...settings.clinicalSpaceKeys, space.key] });
   }
 
   let createdPages = 0;
   let updatedPages = 0;
   let reusedPages = 0;
 
-  const existingPages = await listExistingPagesInSpace(space.id);
+  const existingPages = await listExistingPagesInSpace(space.id, space.key);
 
   // Update "Sample Hospital Home" as the calling user so it isn't owned solely by the app bot.
-  if (space.homepageId) {
+  if (space.homepageId && space.owned) {
     try {
       const homeRes = await confluenceRequest(route`/wiki/api/v2/pages/${space.homepageId}`);
       if (homeRes.ok) {
@@ -431,7 +539,7 @@ export async function loadSampleHospital(): Promise<{
           space.homepageId,
           Number(homeData.version?.number ?? 1),
           homeData.title ?? 'Sample Hospital Home',
-          `<p>Fictional perioperative and ICU protocol library for demonstrating Shortfall drug shortage response inside Confluence and Jira. Contains no patient data.</p>`,
+          `<!-- shortfall-sample-page --><p>Fictional perioperative and ICU protocol library for demonstrating Shortfall drug shortage response inside Confluence and Jira. Contains no patient data.</p>`,
         );
       }
     } catch {
@@ -439,9 +547,25 @@ export async function loadSampleHospital(): Promise<{
     }
   }
 
+  refs.createdPageIds = refs.createdPageIds ?? [];
+  const persistRefs = async () => {
+    refs.createdPageIds = [...new Set(refs.createdPageIds ?? [])];
+    refs.pageIds = [...new Set(refs.pageIds)];
+    await kvs.set(KVS_KEY, refs);
+  };
+
   for (const page of SAMPLE_PAGES) {
     const existing = existingPages.get(page.title.trim().toLowerCase());
     if (existing) {
+      const shortfallOwnsPage = Boolean(
+        refs.createdPageIds?.includes(existing.id) ||
+          existing.body.includes('shortfall-sample-page') ||
+          (space.owned && existing.body.includes('Fictional sample')),
+      );
+      if (!shortfallOwnsPage) {
+        warnings.push(`Skipped pre-existing page "${page.title}" to protect existing content`);
+        continue;
+      }
       try {
         await updatePage(existing.id, existing.version, page.title, page.body);
         updatedPages++;
@@ -450,11 +574,15 @@ export async function loadSampleHospital(): Promise<{
         reusedPages++;
       }
       if (!refs.pageIds.includes(existing.id)) refs.pageIds.push(existing.id);
+      if (!refs.createdPageIds.includes(existing.id)) refs.createdPageIds.push(existing.id);
+      await persistRefs();
     } else {
       try {
         const id = await createPage(space.id, page.title, page.body);
         createdPages++;
         if (!refs.pageIds.includes(id)) refs.pageIds.push(id);
+        if (!refs.createdPageIds.includes(id)) refs.createdPageIds.push(id);
+        await persistRefs();
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'request failed';
         warnings.push(`Could not create "${page.title}" (${msg})`);
@@ -621,11 +749,17 @@ export async function removeSampleHospital(): Promise<{
   const warnings: string[] = [];
   let removedPages = 0;
 
-  for (const id of refs.pageIds) {
+  const deletionIds = [...new Set(refs.createdPageIds !== undefined ? refs.createdPageIds : refs.pageIds)];
+  const failedPageIds: string[] = [];
+  for (const id of deletionIds) {
     const del = await confluenceRequest(route`/wiki/api/v2/pages/${id}`, { method: 'DELETE' });
-    if (del.ok || del.status === 404) removedPages++;
-    else warnings.push(`delete page ${id}: HTTP ${del.status}`);
-    await execute(`DELETE FROM impact_item WHERE kind = 'page' AND ref_id = ?`, [id]);
+    if (del.ok || del.status === 404) {
+      removedPages++;
+      await execute(`DELETE FROM impact_item WHERE kind = 'page' AND ref_id = ?`, [id]);
+    } else {
+      failedPageIds.push(id);
+      warnings.push(`delete page ${id}: HTTP ${del.status}`);
+    }
   }
 
   // Delete sample temporary changes and sample responses.
@@ -661,17 +795,22 @@ export async function removeSampleHospital(): Promise<{
 
   // Remove SHOSP from clinicalSpaceKeys.
   const settings = await getSettings();
-  if (settings.clinicalSpaceKeys.includes(SPACE_KEY)) {
+  const sampleSpaceKey = refs.spaceKey ?? SPACE_KEY;
+  if (settings.clinicalSpaceKeys.includes(sampleSpaceKey)) {
     await saveSettings({
-      clinicalSpaceKeys: settings.clinicalSpaceKeys.filter((k) => k !== SPACE_KEY),
+      clinicalSpaceKeys: settings.clinicalSpaceKeys.filter((k) => k !== sampleSpaceKey),
     });
   }
 
   await kvs.set(KVS_KEY, {
-    pageIds: [],
+    spaceKey: refs.spaceKey,
+    pageIds: failedPageIds,
+    createdPageIds: failedPageIds,
     formularyIds: [],
     responseIds: [],
     tempChangeIds: [],
+    createdSpace: refs.createdSpace,
+    createdHomepageId: refs.createdHomepageId,
   });
 
   // Note: Confluence exposes no space-delete API; the empty Sample Hospital

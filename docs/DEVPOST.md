@@ -10,7 +10,7 @@ Confluence.
 
 US hospitals spent 20.2 million staff hours and $894 million in labor
 managing drug shortages in a year (Vizient 2024). Large hospitals spend up
-to 66 staff hours a week on it (ASHP 2024). The work is not the clinical
+to 66 staff hours a week on overall drug-shortage mitigation work (ASHP 2024). The work is not the clinical
 decision — it's the scavenger hunt: which protocols and order sets name the
 drug, who owns each one, what was decided last time, and remembering to undo
 the temporary changes when supply returns.
@@ -80,7 +80,7 @@ and clearly labeled `openFDA record (raw data)`) and carries the verbatim
 openFDA disclaimer. All SQL uses parameterized `sql.prepare` bindings (17
 total statements for a no-change sync + dashboard load). Automatic Jira
 writes default OFF; agent writes always confirm first. Sample hospital data
-is created through the normal Confluence v2 APIs and tested with 49 offline
+is created through the normal Confluence v2 APIs and tested with 79 offline
 Vitest unit tests against saved openFDA/RxNav fixtures.
 
 ## Links

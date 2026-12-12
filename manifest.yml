@@ -306,6 +306,11 @@ permissions:
       - "unsafe-inline"
 
 app:
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
   runtime:
     name: nodejs24.x
     memoryMB: 512

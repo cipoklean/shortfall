@@ -1,7 +1,7 @@
 import { migrationRunner, sql } from '@forge/sql';
 import { kvs } from '@forge/kvs';
 
-const SCHEMA_VERSION = '017';
+const SCHEMA_VERSION = '032';
 const SCHEMA_KVS_KEY = 'shortfall:schemaVersion';
 
 let schemaVerifiedInMemory = false;
@@ -233,6 +233,89 @@ migrationRunner.enqueue(
     UNIQUE KEY uq_owner_task_ing_owner (ingredient_key, owner_key),
     INDEX idx_owner_task_response (response_id)
   )`,
+);
+
+
+// Forge SQL executes TiDB DDL asynchronously; IF [NOT] EXISTS makes retries
+// reconcile cleanly when the DDL API deadline expires after the schema change lands.
+// Persist who approved the clinical decision and when.
+migrationRunner.enqueue(
+  '018-response-decision-by',
+  `ALTER TABLE response ADD COLUMN IF NOT EXISTS decision_approved_by VARCHAR(256)`,
+);
+
+migrationRunner.enqueue(
+  '019-response-decision-at',
+  `ALTER TABLE response ADD COLUMN IF NOT EXISTS decision_approved_at DATETIME`,
+);
+
+migrationRunner.enqueue(
+  '020-response-decision-src-url',
+  `ALTER TABLE response ADD COLUMN IF NOT EXISTS decision_source_url VARCHAR(1024)`,
+);
+
+migrationRunner.enqueue(
+  '021-response-decision-src-title',
+  `ALTER TABLE response ADD COLUMN IF NOT EXISTS decision_source_title VARCHAR(512)`,
+);
+
+// Single active response slot per ingredient, atomically reserved in InnoDB.
+migrationRunner.enqueue(
+  '022-response-active-slot',
+  `ALTER TABLE response ADD COLUMN IF NOT EXISTS active_slot VARCHAR(256)`,
+);
+
+migrationRunner.enqueue(
+  '023-response-active-slot-uq',
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_response_active_slot ON response (active_slot)`,
+);
+
+// Bind temporary workarounds to the exact protocol page / owner they changed.
+migrationRunner.enqueue(
+  '024-temp-change-target-page',
+  `ALTER TABLE temporary_change ADD COLUMN IF NOT EXISTS target_page_id VARCHAR(64)`,
+);
+
+migrationRunner.enqueue(
+  '025-temp-change-target-title',
+  `ALTER TABLE temporary_change ADD COLUMN IF NOT EXISTS target_page_title VARCHAR(512)`,
+);
+
+migrationRunner.enqueue(
+  '026-temp-change-target-url',
+  `ALTER TABLE temporary_change ADD COLUMN IF NOT EXISTS target_page_url VARCHAR(1024)`,
+);
+
+migrationRunner.enqueue(
+  '027-temp-change-target-owner',
+  `ALTER TABLE temporary_change ADD COLUMN IF NOT EXISTS target_owner_account_id VARCHAR(64)`,
+);
+
+migrationRunner.enqueue(
+  '028-temp-change-target-owner-name',
+  `ALTER TABLE temporary_change ADD COLUMN IF NOT EXISTS target_owner_name VARCHAR(256)`,
+);
+
+// Owner review tasks are scoped per response episode, not globally per ingredient.
+migrationRunner.enqueue(
+  '029-owner-task-drop-old-uq',
+  `ALTER TABLE owner_task DROP INDEX IF EXISTS uq_owner_task_ing_owner`,
+);
+
+migrationRunner.enqueue(
+  '030-owner-task-uq-response',
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_owner_task_resp_owner ON owner_task (response_id, owner_key)`,
+);
+
+// Singleton sync lock: only one queued/running sync can hold this non-null value.
+migrationRunner.enqueue(
+  '031-sync-run-lock',
+  `ALTER TABLE sync_run ADD COLUMN IF NOT EXISTS active_lock VARCHAR(32)`,
+);
+
+migrationRunner.enqueue(
+  '032-sync-run-lock-uq',
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_run_active_lock ON sync_run (active_lock)`,
 );
 
 /** Execute a parameterized SELECT query and return its rows. */

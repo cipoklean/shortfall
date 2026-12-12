@@ -62,6 +62,19 @@ function statusSticker(status) {
   return `<span class="sticker ${cls}">${esc(s)}</span>`;
 }
 
+
+function reversalStatusLabel(tc) {
+  const state = String(tc?.state ?? '').toLowerCase();
+  if (state === 'reversal_open') return 'Reversal in progress';
+  if (state === 'reversed') return 'Reversed';
+  if (state === 'open') {
+    return String(tc?.fda_status ?? '').toLowerCase() === 'resolved'
+      ? 'Reversal due'
+      : 'Open (shortage active)';
+  }
+  return 'Unknown';
+}
+
 function isSecondHop(item) {
   if (Number(item?.hop) === 2 || item?.viaGraph === true || item?.linkedViaGraph === true) return true;
   const via = String(item?.found_via ?? item?.foundVia ?? '').toLowerCase();
@@ -129,7 +142,7 @@ function isSecondHop(item) {
     if (data.responseWorkItem) responseKeys.push(data.responseWorkItem);
     if (Array.isArray(data.responses)) {
       for (const r of data.responses) {
-        const k = typeof r === 'string' ? r : r?.jira_issue_key ?? r?.issueKey;
+        const k = typeof r === 'string' ? r : r?.jira_issue_key ?? r?.jiraIssueKey ?? r?.issueKey;
         if (k && !responseKeys.includes(k)) responseKeys.push(k);
       }
     }
@@ -167,29 +180,41 @@ function isSecondHop(item) {
           ${
             tempList.length
               ? `<ul class="temp-list">${tempList
-                  .map((tc) => `<li>${esc(typeof tc === 'string' ? tc : tc.description)}</li>`)
+                  .map((tc) => {
+                    if (typeof tc === 'string') return `<li>${esc(tc)}</li>`;
+                    const reversalKey = tc.reversal_issue_key ?? tc.reversalIssueKey ?? '';
+                    const ticket = reversalKey && !reversalKey.startsWith('SAMPLE-') && !reversalKey.startsWith('HIST-')
+                      ? ` <a class="chip-issue" href="${esc(jiraIssueUrl(reversalKey))}">${esc(reversalKey)}</a>`
+                      : '';
+                    const target = tc.target_page_title ? ` — ${esc(tc.target_page_title)}` : '';
+                    return `<li><strong>${esc(reversalStatusLabel(tc))}:</strong> ${esc(tc.description)}${target}${ticket}</li>`;
+                  })
                   .join('')}</ul>`
               : `<span style="font-size:12px;color:var(--sf-text-subtle);">${tempCount} temporary change${tempCount === 1 ? '' : 's'} awaiting reversal when supply returns.</span>`
           }
         </div>`;
     }
 
+    const reversalOnly = Boolean(data.reversalPending && !data.hasActiveShortage);
+    const badgeHtml = reversalOnly
+      ? '<span class="sticker sticker-resolved">REVERSAL PENDING</span>'
+      : '<span class="sticker sticker-current">SHORT SUPPLY</span>';
+    const leadText = reversalOnly
+      ? 'The FDA shortage is resolved, but temporary workarounds affecting this page still need reversal:'
+      : anySecondHop
+        ? 'This protocol is linked to an affected FDA shortage presentation (including Teamwork Graph 2nd-hop links):'
+        : 'This page references an active FDA drug shortage presentation:';
+
     el.innerHTML = `
       <div class="header">
         <div class="brand">
           ${SHELF_GAP_SVG}
-          <span class="sticker sticker-current">SHORT SUPPLY</span>
+          ${badgeHtml}
         </div>
-        ${anySecondHop ? '<span class="chip-graph">2nd-hop Graph</span>' : ''}
+        ${anySecondHop && !reversalOnly ? '<span class="chip-graph">2nd-hop Graph</span>' : ''}
       </div>
 
-      <p class="lead">
-        ${
-          anySecondHop
-            ? 'This protocol is linked to an affected FDA shortage presentation (including Teamwork Graph 2nd-hop links):'
-            : 'This page references an active FDA drug shortage presentation:'
-        }
-      </p>
+      <p class="lead">${esc(leadText)}</p>
 
       <ul class="pres-list">${cardsHtml}</ul>
 

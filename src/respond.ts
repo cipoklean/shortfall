@@ -4,7 +4,7 @@ import type { UpdateQueryResponse } from '@forge/sql';
 import { sql, query, execute } from './storage/schema';
 import { getSettings } from './settings';
 import { OPENFDA_DISCLAIMER } from './types';
-import { fdaSourceUrl, baseIngredientName, ingredientSignature } from './match';
+import { fdaSourceUrl, ingredientSignature } from './match';
 import { mapWithConcurrency } from './rxnav';
 
 export const FDA_HUMAN_SHORTAGES_URL = 'https://dps.fda.gov/drugshortages';
@@ -443,9 +443,40 @@ export async function linkJiraIssues(
   }
 }
 
+async function findShortageIssueBySummary(
+  projectKey: string,
+  parentSummary: string,
+  opts?: { asUser?: boolean },
+): Promise<{ id: string; key: string } | null> {
+  const client = opts?.asUser ? api.asUser() : api.asApp();
+  const term = parentSummary
+    .replace(/^\[Shortage\]\s*/, '')
+    .replace(/["\\]/g, ' ')
+    .split(/\s+[—-]\s+/)[0]
+    .trim()
+    .slice(0, 80);
+  if (!term) return null;
+  const expectedSummary = parentSummary.replace(/\s+/g, ' ').trim().slice(0, 240);
+  const jql = `project = "${projectKey.replace(/"/g, '')}" AND summary ~ "${term}"`;
+  try {
+    const res = await client.requestJira(
+      route`/rest/api/3/search/jql?jql=${jql}&fields=summary&maxResults=20`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      issues?: { id?: string; key?: string; fields?: { summary?: string } }[];
+    };
+    const hit = (body.issues ?? []).find((i) => i.fields?.summary === expectedSummary);
+    return hit?.id && hit.key ? { id: hit.id, key: hit.key } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Create a parent Jira response work item for a shortage and (optionally)
- * at most one [Owner Review] task per distinct real owner per ingredient,
+ * at most one [Owner Review] task per distinct real owner per response episode,
  * linked to the parent via a real Jira issueLink. Idempotent across runs.
  */
 export async function createResponseForShortage(
@@ -487,42 +518,7 @@ export async function createResponseForShortage(
   }
 
   const ingKey = ingredientSignature(s.generic_name ?? '');
-
-  // Idempotent by shortage_key AND by active open ingredient response (at most 1 per shorted ingredient).
-  const existingByKey = await query<{ id: number; jira_issue_key: string }>(
-    `SELECT id, jira_issue_key FROM response WHERE shortage_key = ? AND COALESCE(state, 'open') = 'open' LIMIT 1`,
-    [shortageKey],
-  );
-  if (existingByKey.length) {
-    return {
-      created: false,
-      alreadyExists: true,
-      issueKey: existingByKey[0].jira_issue_key,
-      ownerTasks: [],
-    };
-  }
-
-  if (ingKey) {
-    const openRows = await query<{ id: number; ingredient: string; jira_issue_key: string }>(
-      `SELECT id, ingredient, jira_issue_key
-       FROM response
-       WHERE COALESCE(state, 'open') = 'open'
-         AND jira_issue_key IS NOT NULL
-         AND jira_issue_key NOT LIKE 'SAMPLE-%'
-         AND jira_issue_key NOT LIKE 'HIST-%'`,
-    );
-    const sameIng = openRows.find(
-      (r) => ingredientSignature(r.ingredient ?? '') === ingKey,
-    );
-    if (sameIng) {
-      return {
-        created: false,
-        alreadyExists: true,
-        issueKey: sameIng.jira_issue_key,
-        ownerTasks: [],
-      };
-    }
-  }
+  const slot = (ingKey || shortageKey).slice(0, 256);
 
   const [impacts, storedSiteUrl] = await Promise.all([
     query<ImpactOwnerRow>(
@@ -541,6 +537,112 @@ export async function createResponseForShortage(
   const parentSummary = `[Shortage] ${s.generic_name} — ${presentationLabel}`;
   const parentAdf = buildResponseAdf(s, impacts, siteUrl);
 
+  // Reconcile stale pending reservations from interrupted attempts before reserving the slot.
+  const stalePending = await query<{ id: number }>(
+    `SELECT id
+     FROM response
+     WHERE active_slot = ?
+       AND state = 'pending'
+       AND jira_issue_key IS NULL
+       AND opened_at < NOW() - INTERVAL 5 MINUTE`,
+    [slot],
+  );
+  for (const stale of stalePending) {
+    const recovered = await findShortageIssueBySummary(settings.responseProjectKey, parentSummary, {
+      asUser: opts?.asUser,
+    });
+    if (recovered) {
+      await execute(
+        `UPDATE response
+         SET jira_issue_key = ?, jira_issue_id = ?, state = 'open'
+         WHERE id = ?`,
+        [recovered.key, recovered.id, stale.id],
+      );
+      return {
+        created: false,
+        alreadyExists: true,
+        issueKey: recovered.key,
+        ownerTasks: [],
+      };
+    }
+    await execute(`DELETE FROM response WHERE id = ? AND state = 'pending' AND jira_issue_key IS NULL`, [stale.id]);
+  }
+
+  // Backstop idempotency for rows created before active_slot existed.
+  const existingByKey = await query<{ id: number; jira_issue_key: string }>(
+    `SELECT id, jira_issue_key FROM response WHERE shortage_key = ? AND COALESCE(state, 'open') IN ('pending', 'open') LIMIT 1`,
+    [shortageKey],
+  );
+  if (existingByKey.length) {
+    return {
+      created: false,
+      alreadyExists: true,
+      issueKey: existingByKey[0].jira_issue_key,
+      ownerTasks: [],
+    };
+  }
+
+  if (ingKey) {
+    const openRows = await query<{ id: number; ingredient: string; jira_issue_key: string }>(
+      `SELECT id, ingredient, jira_issue_key
+       FROM response
+       WHERE COALESCE(state, 'open') IN ('pending', 'open')
+         AND jira_issue_key IS NOT NULL
+         AND jira_issue_key NOT LIKE 'SAMPLE-%'
+         AND jira_issue_key NOT LIKE 'HIST-%'`,
+    );
+    const sameIng = openRows.find(
+      (r) => ingredientSignature(r.ingredient ?? '') === ingKey,
+    );
+    if (sameIng) {
+      return {
+        created: false,
+        alreadyExists: true,
+        issueKey: sameIng.jira_issue_key,
+        ownerTasks: [],
+      };
+    }
+  }
+
+  let responseId = 0;
+  try {
+    const insertRes = await sql
+      .prepare<UpdateQueryResponse>(
+        `INSERT INTO response (shortage_key, ingredient, state, active_slot, opened_at)
+         VALUES (?, ?, 'pending', ?, NOW())`,
+      )
+      .bindParams(shortageKey, s.generic_name.slice(0, 256), slot)
+      .execute();
+    responseId =
+      extractInsertId(insertRes.rows) ??
+      (
+        await query<{ id: number }>(
+          `SELECT id FROM response WHERE active_slot = ? AND state = 'pending' ORDER BY id DESC LIMIT 1`,
+          [slot],
+        )
+      )[0]?.id ??
+      0;
+  } catch (err) {
+    const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+    if (msg.includes('duplicate') || msg.includes('unique') || msg.includes('1062')) {
+      const existing = await query<{ id: number; jira_issue_key: string | null }>(
+        `SELECT id, jira_issue_key
+         FROM response
+         WHERE active_slot = ? AND COALESCE(state, 'open') IN ('pending', 'open')
+         ORDER BY id DESC
+         LIMIT 1`,
+        [slot],
+      );
+      return {
+        created: false,
+        alreadyExists: true,
+        issueKey: existing[0]?.jira_issue_key ?? undefined,
+        ownerTasks: [],
+      };
+    }
+    return { created: false, ownerTasks: [], error: String(err) };
+  }
+
   let issue: { id: string; key: string };
   try {
     issue = await createJiraWorkItem(settings.responseProjectKey, parentSummary, parentSummary, {
@@ -550,26 +652,39 @@ export async function createResponseForShortage(
       descriptionAdf: parentAdf,
     });
   } catch (e) {
+    // A network/5xx failure can occur after Jira has already accepted the
+    // issue. Reconcile by exact summary before releasing the active slot so a
+    // retry does not create a duplicate parent response.
+    const recovered = await findShortageIssueBySummary(settings.responseProjectKey, parentSummary, {
+      asUser: opts?.asUser,
+    });
+    if (recovered) {
+      await execute(
+        `UPDATE response
+         SET jira_issue_key = ?, jira_issue_id = ?, state = 'open'
+         WHERE id = ?`,
+        [recovered.key, recovered.id, responseId],
+      );
+      return {
+        created: false,
+        alreadyExists: true,
+        issueKey: recovered.key,
+        ownerTasks: [],
+      };
+    }
+    await execute(
+      `DELETE FROM response WHERE id = ? AND state = 'pending' AND jira_issue_key IS NULL`,
+      [responseId],
+    );
     return { created: false, ownerTasks: [], error: String(e) };
   }
 
-  const insertRes = await sql
-    .prepare<UpdateQueryResponse>(
-      `INSERT INTO response (shortage_key, ingredient, jira_issue_key, jira_issue_id, state, opened_at)
-       VALUES (?, ?, ?, ?, 'open', NOW())`,
-    )
-    .bindParams(shortageKey, s.generic_name, issue.key, issue.id)
-    .execute();
-
-  const responseId =
-    extractInsertId(insertRes.rows) ??
-    (
-      await query<{ id: number }>(
-        `SELECT id FROM response WHERE jira_issue_key = ? ORDER BY id DESC LIMIT 1`,
-        [issue.key],
-      )
-    )[0]?.id ??
-    0;
+  await execute(
+    `UPDATE response
+     SET jira_issue_key = ?, jira_issue_id = ?, state = 'open'
+     WHERE id = ?`,
+    [issue.key, issue.id, responseId],
+  );
 
   const ownerTasks: string[] = [];
   if (opts?.createOwnerTasks !== false) {
@@ -598,10 +713,11 @@ export async function createResponseForShortage(
 
     const effectiveIngKey = ingKey || shortageKey;
     for (const [ownerKey, owner] of byOwner.entries()) {
-      // Idempotent guard: at most 1 owner task per owner per shorted ingredient.
+      // Idempotent within this response episode only; a future episode for the
+      // same ingredient intentionally receives fresh owner review tasks.
       const existingTask = await query<{ jira_issue_key: string }>(
-        `SELECT jira_issue_key FROM owner_task WHERE ingredient_key = ? AND owner_key = ? LIMIT 1`,
-        [effectiveIngKey, ownerKey],
+        `SELECT jira_issue_key FROM owner_task WHERE response_id = ? AND owner_key = ? LIMIT 1`,
+        [responseId, ownerKey],
       );
       if (existingTask.length) continue;
 
@@ -649,7 +765,7 @@ export async function createResponseForShortage(
 /**
  * Create missing [Owner Review] Jira tasks (with real Relates issue links)
  * for an existing open response once human page owners have been resolved
- * (e.g. after running Enrich owners & links). Idempotent per (ingredient, owner).
+ * (e.g. after running Enrich owners & links). Idempotent per (response, owner).
  */
 export async function createOwnerTasksForResponse(
   shortageKey: string,
@@ -668,7 +784,7 @@ export async function createOwnerTasksForResponse(
   const s = shortageRows[0];
   if (!s) return { created: [], skippedExisting: 0, error: `Unknown shortage ${shortageKey}` };
 
-  const ingKey = baseIngredientName(s.generic_name ?? '').toLowerCase();
+  const ingKey = ingredientSignature(s.generic_name ?? '');
   const openRespRows = await query<{ id: number; ingredient: string; jira_issue_key: string }>(
     `SELECT id, ingredient, jira_issue_key
      FROM response
@@ -678,7 +794,7 @@ export async function createOwnerTasksForResponse(
        AND jira_issue_key NOT LIKE 'HIST-%'`,
   );
   const resp =
-    openRespRows.find((r) => baseIngredientName(r.ingredient ?? '').toLowerCase() === ingKey) ??
+    openRespRows.find((r) => ingredientSignature(r.ingredient ?? '') === ingKey) ??
     (
       await query<{ id: number; ingredient: string; jira_issue_key: string }>(
         `SELECT id, ingredient, jira_issue_key FROM response WHERE shortage_key = ? AND COALESCE(state, 'open') = 'open' LIMIT 1`,
@@ -732,8 +848,8 @@ export async function createOwnerTasksForResponse(
 
   for (const [ownerKey, owner] of byOwner.entries()) {
     const existing = await query<{ jira_issue_key: string }>(
-      `SELECT jira_issue_key FROM owner_task WHERE ingredient_key = ? AND owner_key = ? LIMIT 1`,
-      [effectiveIngKey, ownerKey],
+      `SELECT jira_issue_key FROM owner_task WHERE response_id = ? AND owner_key = ? LIMIT 1`,
+      [resp.id, ownerKey],
     );
     if (existing.length) {
       skippedExisting++;
@@ -773,7 +889,7 @@ export async function createOwnerTasksForResponse(
 /**
  * Create missing [Owner Review] Jira tasks (with real Relates issue links)
  * across ALL open Jira shortage responses whose impacted pages now have
- * resolved human owners. Idempotent: at most 1 task per (ingredient, owner).
+ * resolved human owners. Idempotent: at most 1 task per (response, owner).
  */
 export async function syncOwnerTasksForOpenResponses(
   opts?: { asUser?: boolean },
@@ -809,15 +925,15 @@ export async function syncOwnerTasksForOpenResponses(
          AND LOWER(i.owner_name) != 'shortfall'
          AND (i.kind != 'jira' OR (i.title NOT LIKE '[Shortage]%' AND i.title NOT LIKE '[Owner Review]%' AND i.title NOT LIKE '[Reversal]%'))`,
     ),
-    query<{ ingredient_key: string; owner_key: string }>(
-      `SELECT ingredient_key, owner_key FROM owner_task`,
+    query<{ response_id: number; owner_key: string }>(
+      `SELECT response_id, owner_key FROM owner_task`,
     ),
     kvs.get('siteUrl') as Promise<string | undefined>,
   ]);
 
   const siteUrl = storedSiteUrl ? String(storedSiteUrl).replace(/\/+$/, '') : undefined;
   const existingPairs = new Set(
-    existingTasks.map((t) => `${t.ingredient_key}|${t.owner_key}`),
+    existingTasks.map((t) => `${t.response_id}|${t.owner_key}`),
   );
 
   // Group impacted items with human owners by exact ingredientSignature.
@@ -872,7 +988,7 @@ export async function syncOwnerTasksForOpenResponses(
 
     const effectiveIngKey = sig || resp.shortage_key;
     for (const [ownerKey, owner] of byOwner.entries()) {
-      const pairKey = `${effectiveIngKey}|${ownerKey}`;
+      const pairKey = `${resp.id}|${ownerKey}`;
       if (existingPairs.has(pairKey)) {
         skippedExisting++;
         continue;
@@ -1015,7 +1131,7 @@ export async function closeSupersededResponses(
     const ingKey = ingredientSignature(resp.ingredient ?? '');
     if (ingKey && activeIngredients.has(ingKey)) continue;
     await execute(
-      `UPDATE response SET state = 'superseded', resolved_at = NOW() WHERE id = ?`,
+      `UPDATE response SET state = 'superseded', resolved_at = NOW(), active_slot = NULL WHERE id = ?`,
       [resp.id],
     );
     closed++;
@@ -1023,18 +1139,90 @@ export async function closeSupersededResponses(
   return { closed };
 }
 
+export interface TemporaryChangeTarget {
+  pageId?: string;
+  pageTitle?: string;
+  pageUrl?: string;
+  ownerAccountId?: string;
+  ownerName?: string;
+}
+
 /** Record a temporary mitigation change linked to a shortage response. */
 export async function recordTemporaryChange(
   responseId: number,
   description: string,
   impactItemId?: number | null,
+  target?: TemporaryChangeTarget,
 ): Promise<{ id: number }> {
+  let impactRow:
+    | {
+        id: number;
+        ref_id: string;
+        title: string;
+        url: string;
+        owner_account_id: string | null;
+        owner_name: string | null;
+      }
+    | undefined;
+  if (impactItemId != null) {
+    const rows = await query<{
+      id: number;
+      ref_id: string;
+      title: string;
+      url: string;
+      owner_account_id: string | null;
+      owner_name: string | null;
+    }>(
+      `SELECT id, ref_id, title, url, owner_account_id, owner_name
+       FROM impact_item
+       WHERE id = ? AND kind = 'page'
+       LIMIT 1`,
+      [impactItemId],
+    );
+    impactRow = rows[0];
+  } else if (target?.pageId) {
+    const rows = await query<{
+      id: number;
+      ref_id: string;
+      title: string;
+      url: string;
+      owner_account_id: string | null;
+      owner_name: string | null;
+    }>(
+      `SELECT id, ref_id, title, url, owner_account_id, owner_name
+       FROM impact_item
+       WHERE kind = 'page' AND ref_id = ?
+       ORDER BY id ASC
+       LIMIT 1`,
+      [String(target.pageId)],
+    );
+    impactRow = rows[0];
+  }
+
+  const targetPageId = impactRow?.ref_id ?? target?.pageId ?? null;
+  const targetPageTitle = impactRow?.title ?? target?.pageTitle ?? null;
+  const targetPageUrl = impactRow?.url ?? target?.pageUrl ?? null;
+  const targetOwnerAccountId = impactRow?.owner_account_id ?? target?.ownerAccountId ?? null;
+  const targetOwnerName = impactRow?.owner_name ?? target?.ownerName ?? null;
+
   const res = await sql
     .prepare<UpdateQueryResponse>(
-      `INSERT INTO temporary_change (response_id, description, impact_item_id, state, created_at)
-       VALUES (?, ?, ?, 'open', NOW())`,
+      `INSERT INTO temporary_change (
+         response_id, description, impact_item_id, state, created_at,
+         target_page_id, target_page_title, target_page_url,
+         target_owner_account_id, target_owner_name
+       ) VALUES (?, ?, ?, 'open', NOW(), ?, ?, ?, ?, ?)`,
     )
-    .bindParams(responseId, description.slice(0, 1024), impactItemId ?? null)
+    .bindParams(
+      responseId,
+      description.slice(0, 1024),
+      impactItemId ?? impactRow?.id ?? null,
+      targetPageId ? String(targetPageId).slice(0, 64) : null,
+      targetPageTitle ? String(targetPageTitle).slice(0, 512) : null,
+      targetPageUrl ? String(targetPageUrl).slice(0, 1024) : null,
+      targetOwnerAccountId ? String(targetOwnerAccountId).slice(0, 64) : null,
+      targetOwnerName ? String(targetOwnerName).slice(0, 256) : null,
+    )
     .execute();
 
   await execute(`UPDATE response SET reversal_needed = 1 WHERE id = ?`, [responseId]);
@@ -1057,16 +1245,28 @@ export async function markTemporaryChangeReversed(changeId: number): Promise<voi
   );
 }
 
-async function processReversalsForResponse(
-  response: { id: number; shortage_key: string; jira_issue_key: string | null },
+export async function processReversalsForResponse(
+  response: { id: number; shortage_key: string; jira_issue_key: string | null; ingredient?: string | null },
   projectKey: string,
   errors: string[],
   opts?: { asUser?: boolean },
 ): Promise<number> {
   let opened = 0;
   const [changes, shortageRows, impacts, storedSiteUrl] = await Promise.all([
-    query<{ id: number; description: string }>(
-      `SELECT id, description FROM temporary_change WHERE response_id = ? AND state = 'open'`,
+    query<{
+      id: number;
+      description: string;
+      impact_item_id: number | null;
+      target_page_id: string | null;
+      target_page_title: string | null;
+      target_page_url: string | null;
+      target_owner_account_id: string | null;
+      target_owner_name: string | null;
+    }>(
+      `SELECT id, description, impact_item_id, target_page_id, target_page_title, target_page_url,
+              target_owner_account_id, target_owner_name
+       FROM temporary_change
+       WHERE response_id = ? AND state = 'open'`,
       [response.id],
     ),
     query<ShortageRow>(
@@ -1086,6 +1286,25 @@ async function processReversalsForResponse(
   ]);
 
   const shortage = shortageRows[0] ?? null;
+  const targetSig = ingredientSignature(shortage?.generic_name ?? response.ingredient ?? '');
+  if (targetSig) {
+    const activeSiblingRows = await query<{ generic_name: string }>(
+      `SELECT DISTINCT s.generic_name
+       FROM shortage s
+       JOIN \`match\` m ON m.shortage_key = s.shortage_key AND m.superseded = 0
+       WHERE s.status IN ('Current', 'To Be Discontinued')`,
+    );
+    const activeSibling = activeSiblingRows.some(
+      (row) => ingredientSignature(row.generic_name ?? '') === targetSig,
+    );
+    if (activeSibling) {
+      const note = `${response.shortage_key}: active sibling presentation with the same ingredient remains in shortage; response left open and ingredient-wide reversals deferred`;
+      console.log(`[shortfall] ${note}`);
+      errors.push(note);
+      return 0;
+    }
+  }
+
   const siteUrl = storedSiteUrl ? String(storedSiteUrl).replace(/\/+$/, '') : undefined;
   const firstHuman = impacts.find((i) => !isBotOwner(i.owner_name) && i.owner_account_id);
   const isRealParent = Boolean(
@@ -1093,13 +1312,32 @@ async function processReversalsForResponse(
       !response.jira_issue_key.startsWith('SAMPLE-') &&
       !response.jira_issue_key.startsWith('HIST-'),
   );
+  let failedCount = 0;
 
   for (const change of changes) {
     try {
+      const targetImpact: ImpactOwnerRow | null = change.target_page_id
+        ? {
+            kind: 'page',
+            ref_id: change.target_page_id,
+            title: change.target_page_title ?? `Confluence page ${change.target_page_id}`,
+            url: change.target_page_url ?? `/wiki/pages/viewpage.action?pageId=${change.target_page_id}`,
+            owner_account_id: change.target_owner_account_id,
+            owner_name: change.target_owner_name,
+            team_name: null,
+          }
+        : null;
+      const prioritizedImpacts = targetImpact
+        ? [targetImpact, ...impacts.filter((i) => !(i.kind === 'page' && i.ref_id === targetImpact.ref_id))]
+        : impacts;
+      const targetOwnerIsHuman = Boolean(
+        change.target_owner_account_id &&
+          (change.target_owner_name ?? '').trim().toLowerCase() !== 'shortfall',
+      );
       const reversalAdf = buildReversalAdf(
         change.description,
         shortage,
-        impacts,
+        prioritizedImpacts,
         response.jira_issue_key,
         siteUrl,
       );
@@ -1108,7 +1346,9 @@ async function processReversalsForResponse(
         `[Reversal] ${change.description}`,
         change.description,
         {
-          assigneeAccountId: firstHuman?.owner_account_id ?? null,
+          assigneeAccountId: targetOwnerIsHuman
+            ? change.target_owner_account_id
+            : firstHuman?.owner_account_id ?? null,
           priority: 'Medium',
           parentKey: isRealParent ? response.jira_issue_key ?? undefined : undefined,
           asUser: opts?.asUser,
@@ -1124,14 +1364,25 @@ async function processReversalsForResponse(
       );
       opened++;
     } catch (e) {
+      failedCount++;
       errors.push(`${response.shortage_key}/${change.id}: ${String(e)}`);
     }
   }
 
-  await execute(
-    `UPDATE response SET state = 'resolved', resolved_at = NOW(), reversal_needed = 0 WHERE id = ?`,
-    [response.id],
-  );
+  const remainingOpen = failedCount === 0
+    ? await query<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM temporary_change WHERE response_id = ? AND state = 'open'`,
+        [response.id],
+      )
+    : [];
+  if (failedCount === 0 && Number(remainingOpen[0]?.n ?? 0) === 0) {
+    await execute(
+      `UPDATE response
+       SET state = 'resolved', resolved_at = NOW(), reversal_needed = 0, active_slot = NULL
+       WHERE id = ?`,
+      [response.id],
+    );
+  }
   return opened;
 }
 

@@ -261,7 +261,7 @@ describe('RxNavClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it('caches nameToRxcui case-insensitively and returns null on HTTP failure', async () => {
+  it('caches nameToRxcui case-insensitively and throws without cache poisoning on persistent HTTP 500', async () => {
     const cache = new Map<string, unknown>();
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
@@ -284,8 +284,50 @@ describe('RxNavClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(cache.get('rxnav:name:cefazolin')).toBe('2180');
 
-    expect(await client.nameToRxcui('unknown-drug')).toBeNull();
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    await expect(client.nameToRxcui('unknown-drug')).rejects.toThrow(/HTTP 500/);
+    expect(fetchImpl).toHaveBeenCalledTimes(4); // initial success + initial failure + 2 retries
+    expect(cache.has('rxnav:name:unknown-drug')).toBe(false);
+  });
+
+  it('retries transient HTTP 429/500 and network failures with backoff before succeeding', async () => {
+    vi.useFakeTimers();
+    try {
+      const responses: (Response | Error)[] = [
+        jsonResponse({}, 429),
+        new Error('network down'),
+        jsonResponse({}, 500),
+        jsonResponse({ idGroup: { rxnormId: ['2180'] } }),
+      ];
+      const fetchImpl = vi.fn(async () => {
+        const next = responses.shift();
+        if (next instanceof Error) throw next;
+        return next!;
+      }) as unknown as typeof fetch;
+      const client = new RxNavClient({ fetchImpl, retryDelayMs: 250, maxRetries: 3 });
+      const pending = client.nameToRxcui('cefazolin');
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toBe('2180');
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not cache empty ingredient results when HTTP 500 persists across retries', async () => {
+    const cache = new Map<string, unknown>();
+    const fetchImpl = vi.fn(async () => jsonResponse({}, 500)) as unknown as typeof fetch;
+    const client = new RxNavClient({
+      fetchImpl,
+      retryDelayMs: 0,
+      maxRetries: 2,
+      cacheGet: async (k) => cache.get(k),
+      cacheSet: async (k, v) => {
+        cache.set(k, v);
+      },
+    });
+    await expect(client.ingredientsForRxcui('1665060')).rejects.toThrow(/HTTP 500/);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(cache.has('rxnav:in:1665060')).toBe(false);
   });
 
   it('resolves and caches ingredientsForRxcui from saved fixture', async () => {

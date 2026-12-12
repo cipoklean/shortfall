@@ -14,7 +14,7 @@ import {
   syncOwnerTasksForOpenResponses,
 } from './respond';
 import { actionGetActiveShortages, actionGetReversalChecklist } from './actions';
-import { saveSettings } from './settings';
+import { saveSettings, sanitizeSettingsForClient } from './settings';
 import { fdaSourceUrl } from './match';
 import { kvs } from '@forge/kvs';
 import api, { route } from '@forge/api';
@@ -86,7 +86,7 @@ export async function webSync(req: WebRequest, ctx: WebContext) {
         patch.clinicalSpaceKeys = req.queryParameters.spaces[0].split(',').filter(Boolean);
       }
       if (req.queryParameters?.setup?.[0] === '1') patch.setupComplete = true;
-      return json(200, await saveSettings(patch));
+      return json(200, sanitizeSettingsForClient(await saveSettings(patch)));
     }
     case 'projects': {
       const res = await api.asApp().requestJira(route`/rest/api/3/project/search`, {
@@ -161,8 +161,8 @@ export async function webReport(req: WebRequest, _ctx: WebContext) {
 
   const pageCheckId = req.queryParameters?.pageId?.[0];
   const { getPageNoticeData, computeDashboardMetrics } = await import('./resolvers');
-  const pageCheck = pageCheckId ? await getPageNoticeData(pageCheckId) : undefined;
-  const kpis = await computeDashboardMetrics();
+  const pageCheck = pageCheckId ? await getPageNoticeData(pageCheckId, { skipPermissionCheck: true }) : undefined;
+  const kpis = await computeDashboardMetrics({ filterForViewer: false });
 
   const includeRovo = req.queryParameters?.rovo?.[0] === '1';
   const rovoCheck = includeRovo
@@ -335,7 +335,7 @@ export async function webReport(req: WebRequest, _ctx: WebContext) {
   if (includeBench) {
     resetSqlStatementCount();
     await runMigrations();
-    await computeDashboardMetrics();
+    await computeDashboardMetrics({ filterForViewer: false });
     await query(
       `SELECT id, kind, state, progress, started_at, finished_at, result
        FROM sync_run ORDER BY started_at DESC, id DESC LIMIT 10`,
