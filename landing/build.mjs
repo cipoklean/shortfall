@@ -33,6 +33,14 @@ const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 cpSync(join(root, 'src'), dist, { recursive: true });
 
+const rawBasePath = (process.env.BASE_PATH ?? config.basePath ?? '').trim();
+const basePath = rawBasePath && rawBasePath !== '/' ? `/${rawBasePath.replace(/^\/+|\/+$/g, '')}` : '';
+
+function applyBasePath(html) {
+  if (!basePath) return html;
+  return html.replace(/(href|src|content)="\/(?!\/)/g, `$1="${basePath}/`);
+}
+
 const htmlFiles = ['index.html', 'setup.html', 'privacy.html', 'support.html'];
 for (const file of htmlFiles) {
   const path = join(dist, file);
@@ -40,8 +48,11 @@ for (const file of htmlFiles) {
   let html = readFileSync(path, 'utf8');
   for (const [key, value] of Object.entries(config)) {
     if (key.startsWith('_')) continue;
-    html = html.replaceAll(`{{${key}}}`, String(value));
+    const rawVal = String(value);
+    const val = key.endsWith('Url') ? rawVal.replaceAll('&', '&amp;') : rawVal;
+    html = html.replaceAll(`{{${key}}}`, val);
   }
+  html = applyBasePath(html);
   writeFileSync(path, html);
   if (file !== 'index.html') {
     const cleanDir = join(dist, file.replace(/\.html$/, ''));
@@ -50,10 +61,23 @@ for (const file of htmlFiles) {
   }
 }
 
+if (basePath) {
+  const mainJsPath = join(dist, 'assets/js/main.js');
+  if (existsSync(mainJsPath)) {
+    const js = readFileSync(mainJsPath, 'utf8').replaceAll(
+      "fetch('/fda-count.json')",
+      `fetch('${basePath}/fda-count.json')`,
+    );
+    writeFileSync(mainJsPath, js);
+  }
+}
+
+writeFileSync(join(dist, '.nojekyll'), '');
+
 // Counter fallback also available as JSON for the runtime fetch path.
 writeFileSync(
   join(dist, 'fda-count.json'),
   JSON.stringify({ count: config.fdaCountFallback, lastUpdated: config.fdaCountFallbackDate }),
 );
 
-console.log(`Built ${htmlFiles.length} pages -> dist/`);
+console.log(`Built ${htmlFiles.length} pages -> dist/ (basePath="${basePath || '/'}")`);
