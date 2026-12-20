@@ -238,10 +238,10 @@ section { padding: 64px 0; }
   border-bottom: 2px solid var(--ink); align-items: center;
 }
 .step:last-child { border-bottom: 0; }
-@media (min-width: 860px) { .step { grid-template-columns: 300px 1fr; } }
+@media (min-width: 860px) { .step { grid-template-columns: 440px 1fr; gap: 28px; } }
 .step:nth-child(even) { background: var(--paper-dark); }
-.step .shot { border: 2px solid var(--ink); background: #fff; }
-.step .shot svg { display: block; width: 100%; height: auto; }
+.step .shot { border: 2px solid var(--ink); background: #fff; overflow: hidden; }
+.step .shot svg, .step .shot img { display: block; width: 100%; height: auto; }
 .step-num {
   font-family: var(--font-head); font-weight: 700; font-size: 2rem;
   color: var(--amber-text); line-height: 1;
