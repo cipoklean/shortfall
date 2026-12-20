@@ -90,7 +90,7 @@ Full instructions (including org-admin Teamwork Graph scope approval) are in [`d
 
 Shortfall is built for healthcare teams where accuracy and restraint matter more than automation:
 
-1. **No patient data.** Never asks for, stores, or displays patient information. Inbound traffic is public FDA/NLM drug metadata only; nothing about the customer's Jira or Confluence site leaves Atlassian Cloud.
+1. **No patient data.** Never asks for, stores, or displays patient information. Only public formulary drug/ingredient names and NDCs are queried against NLM RxNav for normalization; no patient data, Confluence pages, Jira issues, or user data ever leaves Atlassian Cloud.
 2. **No clinical advice.** Never selects, ranks, or recommends a substitute drug. Only alternatives already approved on the hospital's own Confluence pages are quoted, always with a link.
 3. **Every fact has a source.** Every shortage links to both the [FDA Drug Shortages Database](https://dps.fda.gov/drugshortages) and the exact `openFDA record (raw data)` NDC query, accompanied verbatim by the openFDA disclaimer.
 4. **Exact products stay separate.** Different strengths, dosage forms, and package sizes (NDCs) are never merged into one row; single-ingredient presentations never match combination formulary items (and vice versa).
@@ -102,7 +102,7 @@ Shortfall is built for healthcare teams where accuracy and restraint matter more
 
 ## Engineering Highlights (Verified Live)
 
-Measured live on reference demo site `one-atlas-ojjg.atlassian.net` (**v7.17.0**) against real openFDA data (1,581 records):
+Measured live on reference demo site `one-atlas-ojjg.atlassian.net` (**development v7.22.0 / production v2.2.0**) against real openFDA data (1,614 records, `2026-12-18`):
 
 - **Ultra-low Forge SQL footprint:** Cut from ~3,200 statements/sync (initial prototype) down to **17 statements combined** for a full no-change sync + dashboard load (11 sync statements via SHA-256 FDA content-hash skip + 6 dashboard load statements via single-query aggregate KPIs and KVS-cached schema version guard).
 - **Pharmacy-grade matching:** Converts FDA 10-digit hyphenated NDCs (`4-4-2`, `5-3-2`, `5-4-1`) to HIPAA 11-digit (`5-4-2`) format, strips FDA `openfda.rxcui` SPL family contamination, enforces whole-word token boundaries (`epinephrine` != `norepinephrine`), and enforces strict single-vs-combo symmetry.
@@ -136,9 +136,8 @@ src/
 skills/drug-shortage-response/   Rovo skill 6-phase response playbook (SKILL.md)
 mcp/SKILL.md                     Standalone MCP skill guide for Rovo Studio and external MCP clients
 ui/                              Custom UI source bundled via esbuild -> static/ (dashboard, issue-panel, byline)
-scripts/cleanup-demo.ts          Safe dry-run-by-default cleanup CLI for demo Jira response projects
 test/                            79 offline Vitest unit tests + real openFDA / RxNav fixtures
-landing/                         Zero-dependency static site (/, /setup, /privacy, /support) with live FDA counter
+landing/                         Zero-dependency static site (/, /setup, /privacy, /support, /install) with live FDA counter
 docs/                            JUDGES.md
 ```
 
@@ -156,14 +155,14 @@ npm run lint            # ESLint (src + test)
 npm test                # 79 offline Vitest tests against saved fixtures
 forge lint              # validate Forge manifest & Rovo skill/MCP config
 forge deploy -e development --non-interactive
-forge install --demo-site -p Jira -e development --upgrade --non-interactive
-forge install --demo-site -p Confluence -e development --upgrade --non-interactive
+forge install --site <your-site>.atlassian.net -p Jira -e development --upgrade --non-interactive
+# app.compatibility shares one installation context across Jira (required) and Confluence (optional)
 ```
 
 Build and preview the static landing site locally:
 
 ```bash
-npm run landing:build   # builds landing/dist/ (including clean /setup, /privacy, /support)
+npm run landing:build   # builds landing/dist/ (/, /setup, /privacy, /support, /install)
 cd landing/dist && python3 -m http.server 4173
 ```
 

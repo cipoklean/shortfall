@@ -91,10 +91,10 @@ Confluence both present.
 ## Verified on the reference demo site
 
 All of the following ran against live openFDA data on
-`one-atlas-ojjg.atlassian.net` (v7.17.0), not fixtures:
+`one-atlas-ojjg.atlassian.net` (development `v7.22.0` / production `v2.2.0`), not fixtures:
 
-- Sync queued as an async job fetched 1,581 FDA records
-  (`meta.last_updated` 2026-11-20) and matched 189 presentations (`174`
+- Sync queued as an async job fetched 1,614 FDA records
+  (`meta.last_updated` 2026-12-18) and matched 189 presentations (`174`
   Current, `3` To Be Discontinued, `12` Resolved) against the 12-item
   surgical formulary with strict single-vs-combination symmetry; re-running
   produced zero duplicates and used **17 Forge SQL statements combined**

@@ -47,3 +47,4 @@ jobs:
           test -f dist/setup/index.html
           test -f dist/privacy/index.html
           test -f dist/support/index.html
+          test -f dist/install/index.html
