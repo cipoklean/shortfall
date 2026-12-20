@@ -41,7 +41,7 @@ function applyBasePath(html) {
   return html.replace(/(href|src|content)="\/(?!\/)/g, `$1="${basePath}/`);
 }
 
-const htmlFiles = ['index.html', 'setup.html', 'privacy.html', 'support.html'];
+const htmlFiles = ['index.html', 'setup.html', 'privacy.html', 'support.html', 'install.html'];
 for (const file of htmlFiles) {
   const path = join(dist, file);
   if (!existsSync(path)) continue;
